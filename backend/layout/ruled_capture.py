@@ -22,10 +22,12 @@ def _runs(values):
     return result
 
 
-def visible_grid(image, words=()):
+def visible_grid(image, words=(), *, pixel_threshold=150):
     import numpy as np
     # Scan cost is bounded by MAX_PIXELS, independent of text/candidate search.
-    dark=np.asarray(image.convert('L'))<150
+    if type(pixel_threshold) is not int or not 1 <= pixel_threshold <= 254:
+        raise ValueError('S2A_PIXEL_THRESHOLD')
+    dark=np.asarray(image.convert('L'))<pixel_threshold
     def longest(axis):
         result=np.zeros(dark.shape[1-axis], dtype='int32')
         current=result.copy()
@@ -92,7 +94,7 @@ def visible_grid(image, words=()):
             if len(local)>256:raise ValueError('S2A_LOCAL_SEPARATOR_CAP')
     return {'status':'MEASURED','xs':xs,'ys':ys,'vertical_coverage':coverage,'raw_vertical_coverage':raw_coverage,
             'local_horizontal_rules':[{k:v[k] for k in ('y','x0','x1')} for v in local],
-            'rule_tolerance':tolerance,'rule_inset':inset,'pixel_threshold':150,'separator_policy':'closed major rules; text-box-aware open strips; local horizontal rules bound to measured columns'}
+            'rule_tolerance':tolerance,'rule_inset':inset,'pixel_threshold':pixel_threshold,'separator_policy':'closed major rules; text-box-aware open strips; local horizontal rules bound to measured columns'}
 
 
 
