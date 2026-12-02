@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; frame-src 'self' file:; img-src 'self' file: data:; base-uri 'none'; form-action 'none'">
+  <title>Independent timetable review</title>
+  <link rel="stylesheet" href="review.css">
+  <script id="review-data" type="application/json">__M5_DATA__</script>
+  <script src="review.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1 id="title">Independent timetable review</h1>
+    <div class="toolbar" id="review-toolbar" hidden>
+      <span id="progress-label"></span>
+      <progress id="progress" aria-label="Recorded decisions"></progress>
+      <button type="button" id="finish">Review and finish</button>
+    </div>
+  </header>
+  <main id="screen">
+    <noscript>Enable JavaScript in your browser to record judgments and export your review.</noscript>
+    <p id="loading">Loading the review packet…</p>
+  </main>
+  <footer>
+    <p id="storage-status" role="status"></p>
+    <div id="backup" class="toolbar" hidden>
+      <button type="button" id="save-draft">Download progress backup</button>
+      <label for="resume-draft">Resume from backup</label>
+      <input id="resume-draft" type="file" accept=".json,application/json">
+    </div>
+  </footer>
+</body>
+</html>

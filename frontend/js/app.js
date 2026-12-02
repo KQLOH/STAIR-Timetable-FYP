@@ -34,7 +34,7 @@ const analysisController = typeof STAIRAnalysis === "undefined" ? null : new STA
 });
 const reviewController = typeof STAIRReview === "undefined" ? null : new STAIRReview.Controller({
     base:API_BASE, getSource:reviewSource,
-    openDialog:()=>shellControls?.openDialog("reviewDrawer"), closeDialog:()=>shellControls?.close(),
+    openDialog:replacement=>shellControls?.openDialog("reviewDrawer", document.activeElement, replacement), closeDialog:()=>shellControls?.close(),
     onInvalidate:invalidateReviewDiagnostics, onSnapshot:applyReviewSnapshot, onHighlight:highlightReviewEvidence,
     onForget:clearReviewSessionProjection
     // No host transport or grant is installed by normal startup.

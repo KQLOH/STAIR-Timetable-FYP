@@ -10,7 +10,8 @@ def fixed(value):
 
 def applicable(group):
     # Core alternatives count once each; source-visible conditionals remain expected.
-    fields = [field for field, nodes in group.domains.items() if any(n.state != FieldState.MISSING for n in nodes)
+    observed = {FieldState.PRESENT, FieldState.UNRESOLVED, FieldState.CONFLICTING}
+    fields = [field for field, nodes in group.domains.items() if any(n.state in observed for n in nodes)
               and field not in {'course_code','course_name','day_of_week','date','start_time','end_time'}]
     return [('course_code','course_name'), ('day_of_week','date'), ('start_time',), ('end_time',)] + [(f,) for f in fields]
 
@@ -20,7 +21,8 @@ def support(node, graph, settings):
         return 0
     route = next(s.route for s in graph.evidence if s.evidence_id in node.evidence_ids)
     table = settings.route_support_tables.get(route, ())
-    x = fixed(Decimal(str(node.confidence)) * 10000)
+    native = Decimal(str(node.confidence)) * 10000
+    x = int(native) if 'spring2026-stacked-body-token-confidence-v1' in node.transformations else fixed(native)
     if not table:
         return 0
     # Explicit monotone step lookup. No invented confidence for native evidence.
@@ -53,6 +55,11 @@ def score(group, selection, graph, settings):
 def objective(record, settings, mode):
     soft = fixed(sum(Decimal(record['soft_magnitudes'][k])*w for k,w in settings.soft_weights.items())/10000)
     return record['base_units']-record['omission_units']-(soft if mode == 'constrained' else 0)
+
+
+def capped_routing_penalty(record):
+    """Chapter 4 P(e), separate from the weighted decoder objective."""
+    return min(10000, sum(record['soft_magnitudes'].values())) / 10000
 
 
 def soft_findings(group, record, settings):

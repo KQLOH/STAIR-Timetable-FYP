@@ -15,6 +15,11 @@ def binding(bundle,event):
 
 def build_preview(bundle,snapshot,*,test_authorized=False,clock=utc_now,registry=None):
     results=tuple(assess(bundle,e,test_authorized=test_authorized,registry=registry) for e in bundle.packet.events)
+    return _plan_operations(bundle, snapshot, results, clock=clock)
+
+
+def _plan_operations(bundle, snapshot, results, *, clock=utc_now):
+    """Pure diff/constraint planning. Permission checks live in the caller."""
     keys=[e.identity.stable_key for e in bundle.packet.events if e.identity.stable_key]
     operations=[]; observed=set(keys)
     def operation(action,candidate,key,entry,before,after,reasons):

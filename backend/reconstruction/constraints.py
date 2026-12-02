@@ -133,6 +133,8 @@ def timetable_findings(assignments, graph):
         if weeks1 and weeks2 and not active1 & active2:
             emit('C01', True, 'Disjoint evidenced teaching weeks'); continue
         date1,date2 = a.get('date') or _source_value(g1,'date'),b.get('date') or _source_value(g2,'date')
+        if date1 and date2 and date1 != date2 and not a.get('end_day_offset') and not b.get('end_day_offset'):
+            emit('C01', True, 'Distinct evidenced occurrence dates'); continue
         day1,day2 = a.get('day_of_week') or _source_value(g1,'day_of_week'),b.get('day_of_week') or _source_value(g2,'day_of_week')
         same_date = bool(date1 and date1 == date2)
         same_weekday = bool(day1 and day1 == day2)

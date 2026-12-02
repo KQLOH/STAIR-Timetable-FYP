@@ -38,6 +38,7 @@ def feasible_slot_exists(payload):
     return False
 
 class LocalChoiceProvider:
+    execution_location='LOCAL'
     def __init__(self,model_path,*,timeout_seconds=30):
         self.path=Path(model_path);self.timeout_seconds=timeout_seconds
         self.model=None;self.tokenizer=None;self.last_trace=None

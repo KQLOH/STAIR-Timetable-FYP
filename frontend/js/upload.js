@@ -696,7 +696,7 @@
             }else facts.append(node('p','Routing has not been assessed for this exact revision. Refresh or check the saved class.','uncertain-field'));
             body.append(facts);
             const footer=node('div',null,'class-footer');footer.append(node('span',humanCorrected(event)?'Human corrected':'Automatically extracted','class-status'),status,node('span',independentlyVerified(event)?'Independently verified':'Not yet verified independently','verification-note'));
-            const inspect=node('button','View source','text-button');inspect.type='button';inspect.addEventListener('click',()=>inspectEvent(event,result,inspect));footer.append(inspect);const edit=node('button','Edit class','text-button');edit.type='button';edit.addEventListener('click',()=>global.document.dispatchEvent(new global.CustomEvent('stair-edit-class',{detail:{candidateId:event.candidate_id}})));footer.append(edit);body.append(footer);
+            const inspect=node('button','View source','text-button');inspect.type='button';inspect.addEventListener('click',()=>inspectEvent(event,result,inspect));footer.append(inspect);const edit=node('button','Edit class','text-button');edit.type='button';edit.dataset.editCandidate=event.candidate_id;edit.addEventListener('click',()=>global.document.dispatchEvent(new global.CustomEvent('stair-edit-class',{detail:{candidateId:event.candidate_id}})));footer.append(edit);body.append(footer);
             const technical=node('details',null,'class-technical');technical.append(node('summary','View OCR details'));
             for(const {page,region} of eventRegions(event,result))technical.append(details('Original OCR text and confidence',regionReadings(page,region)));
             if(corrections.length) {

@@ -13,9 +13,11 @@ UNRESOLVED={'PENDING','OUTCOME_UNKNOWN','RECONCILIATION_REQUIRED'}
 
 
 class LocalSandbox:
-    def __init__(self,directory,sandbox_id,access,*,test_only=False,clock=utc_now,registry=None):
+    def __init__(self,directory,sandbox_id,access,*,test_only=False,clock=utc_now,registry=None,candidate_order=False):
         if not sandbox_id.startswith(('local:','test:')): raise CalendarError('LOCAL_SANDBOX_ID_REQUIRED',422)
+        if candidate_order and not test_only: raise CalendarError('TEST_ORDER_REQUIRES_ISOLATED_SANDBOX',422)
         self.sandbox_id=sandbox_id;self.access=access;self.clock=clock;self.fixtures=None;self.registry=registry
+        self.candidate_order=candidate_order
         self.snapshot_scope='TEST_ONLY' if test_only else 'DEVELOPMENT_BLOCKED'
         self.journal=Journal(directory,test_only=test_only)
         with self.journal.locked():
@@ -43,6 +45,9 @@ class LocalSandbox:
             state,_=self.journal.load()
             test=state['scope']=='TEST_ONLY' and self.fixtures is not None and self.fixtures.authorizes(bundle)
             plan=build_preview(bundle,self._snapshot(state),test_authorized=test,clock=self.clock,registry=self.registry)
+            if self.candidate_order:
+                plan=plan.model_copy(update={'operations':tuple(sorted(
+                    plan.operations,key=lambda op:(op.candidate_id is None,op.candidate_id or '',op.operation_key)))})
             family=digest({'family':bundle.packet.source.source_family_id,'timetable':bundle.packet.source.timetable_id,
                            'capture_fallback':bundle.packet.source.source_document_id if not bundle.packet.source.source_family_id else None})
             old_observation=state['observations'].get(family)

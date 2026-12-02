@@ -243,11 +243,11 @@ def name_title(cell,pagecells,days):
     return raw
 
 
-def ruled_graph(packet,supplement):
+def ruled_graph(packet,supplement,*,axis_normalizer=None):
     if not isinstance(supplement,RuledEvidence):supplement=RuledEvidence.model_validate(supplement)
     validate_binding(packet,supplement)
     settings=development_settings(profile_id=PROFILE)
-    extras=list(word_spans(packet,supplement)); derived=[]; allgroups=[];issues=[];cellmeta=[];budget=[0]
+    extras=list(word_spans(packet,supplement)); derived=[]; allgroups=[];issues=[];cellmeta=[];budget=[0];axis_reports=[]
     for page in supplement.pages:
         pagecells,diagnostics=cells(page,budget);issues.extend(diagnostics)
         day_axis=weekday_cells(pagecells)
@@ -280,6 +280,11 @@ def ruled_graph(packet,supplement):
             continue
         derived_cells={id(c):cell_span(packet,page,c) for c in pagecells if c['words']}
         derived.extend(derived_cells.values())
+        axis_values={}
+        if axis_normalizer is not None:
+            # Opt-in development authority; normal S2a behavior is unchanged.
+            axis_values,reports=axis_normalizer(packet,page,pagecells,day_axis,derived_cells)
+            axis_reports.extend(reports)
         temp=CanonicalTimetable(source=packet.source,evidence=tuple(derived_cells[id(c)] for c in courses))
         rawgraph=build_graph(temp,settings);aliases=rawgraph.capture_aliases
         # Name-only cells previously vanished into the non-grid fallback. Add a
@@ -348,7 +353,14 @@ def ruled_graph(packet,supplement):
             time_nodes=[]
             for c in times:
                 h=derived_cells[id(c)];ns=_extract(packet.source,h,0,len(h.raw_text),Context())
-                if c['ambiguous'] or ambiguous_clock(h,packet.evidence):valid=False
+                if id(c) in axis_values:
+                    axis=axis_values[id(c)];match=time_header(c)
+                    ns=[]
+                    for index,field in [(1,'start_time'),(2,'end_time')]:
+                        n=_node(packet.source,h,field,match[index],match.start(index),match.end(index),Context(),shared=True,value=axis['interval'][index-1])
+                        ns.append(n.model_copy(update={'evidence_ids':tuple(sorted(set(n.evidence_ids)|set(axis['basis_evidence_ids']))),
+                            'transformations':n.transformations+('source-same-day-clock-axis-v1','axis-proof:'+axis['proof_digest'],'time-pair:axis-'+h.evidence_id)}))
+                if c['ambiguous'] or id(c) not in axis_values and ambiguous_clock(h,packet.evidence):valid=False
                 time_nodes.append([refs(n.model_copy(update={'shared':True}),h,c['words']) for n in ns if n.field in {'start_time','end_time'}])
             if any(len(ns)!=2 or any(n.state!=FieldState.PRESENT for n in ns) for ns in time_nodes):valid=False
             if valid and any(a[1].value!=b[0].value for a,b in zip(time_nodes,time_nodes[1:])):valid=False
@@ -386,6 +398,7 @@ def ruled_graph(packet,supplement):
         'diagnostics':base.diagnostics+('S2A_APPLICATION_ONLY',)})
     layout={'profile':PROFILE,'version':'s2a.3','config_digest':CONFIG_HASH,'cells':cellmeta,'issues':issues,'association_operations':budget[0],
             'trust':'CALLER_SUPPLIED_PIXEL_AND_OCR_EVIDENCE_NOT_AUTHENTICATED','registered_method':False}
+    if axis_normalizer is not None:layout['source_clock_axis_reports']=axis_reports
     return graph,settings,layout
 
 

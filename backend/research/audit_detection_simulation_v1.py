@@ -14,14 +14,21 @@ from backend.research.models import Attestation, AuditSample, SourcePage
 
 
 def simulate_detection(pages: tuple[SourcePage, ...], sample: AuditSample, approval: Attestation,
-                       *, iterations=100000, seed=20260903) -> dict:
+                       *, iterations=100000, seed=20260903, amended_scope=None) -> dict:
     eligible = sorted(p.page_id for p in pages if p.timetable_bearing is True and p.partition != "excluded")
     frame_digest = record_digest([p.model_dump(mode="json") for p in sorted(pages, key=lambda p: p.page_id)])
     if sample.frame_digest != frame_digest or not set(sample.page_ids).issubset(eligible):
         raise AuditError("SIMULATION_FRAME_SAMPLE_MISMATCH")
     if approval.origin != sample.finalized_by.origin or iterations < 1:
         raise AuditError("SIMULATION_APPROVAL_OR_ITERATIONS_INVALID")
-    if approval.origin == "AUTHENTIC" and (len(eligible) != 168 or len(sample.page_ids) != 29 or iterations != 100000 or seed != 20260903):
+    expected_frame = 168
+    if amended_scope is not None:
+        expected = {row for row in amended_scope.approved_pages if row[2] in {'validation', 'test'}}
+        actual = {(p.page_number, p.dependency_group, p.partition) for p in pages}
+        if amended_scope.stage != 'corpus' or amended_scope.amendment.audit_frame != 'reserve' or actual != expected:
+            raise AuditError('AMENDED_SIMULATION_FRAME_MISMATCH')
+        expected_frame = len(expected)
+    if approval.origin == "AUTHENTIC" and (len(eligible) != expected_frame or len(sample.page_ids) != 29 or iterations != 100000 or seed != 20260903):
         raise AuditError("REGISTERED_SIMULATION_CONDITIONS_CHANGED")
     rng, selected = Random(seed), set(sample.page_ids)
     scenarios = []

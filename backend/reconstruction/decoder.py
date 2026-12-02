@@ -50,14 +50,29 @@ def components(graph):
     def merge(i,j):
         parent[root(j)] = root(i)
     scopes = {}
+    def disjoint(left, right):
+        # Only split when every retained source interval is proved disjoint.
+        # Missing selections cannot erase the source-defined C01 scope.
+        def present(g, f):
+            return {str(n.value) for n in g.domains[f] if n.state == FieldState.PRESENT}
+        if any(present(g, 'end_day_offset') - {'0'} for g in (left, right)):
+            return False
+        a, b = present(left, 'date'), present(right, 'date')
+        if a and b and not a & b:
+            return True
+        starts = [present(g, 'start_time') for g in (left, right)]
+        ends = [present(g, 'end_time') for g in (left, right)]
+        if all(starts + ends):
+            return max(ends[0]) <= min(starts[1]) or max(ends[1]) <= min(starts[0])
+        return False
     for i, group in enumerate(graph.groups):
         keys = {('cohort',str(n.value)) for n in group.domains['cohort_id'] if n.state==FieldState.PRESENT}
         keys |= {('ownership',unit) for domain in group.domains.values() for n in domain if not n.shared for unit in n.ownership_units}
         for key in sorted(keys):
-            if key in scopes:
-                merge(scopes[key],i)
-            else:
-                scopes[key]=i
+            for j in scopes.get(key, ()):
+                if key[0] != 'cohort' or not disjoint(graph.groups[j], group):
+                    merge(j,i)
+            scopes.setdefault(key, []).append(i)
     result={}
     for i, group in enumerate(graph.groups):
         result.setdefault(root(i),[]).append(group)
@@ -100,7 +115,7 @@ def _options(group,graph,settings,budget):
     return options
 
 
-def decode(graph,settings,mode,clock=time.monotonic):
+def decode(graph,settings,mode,clock=time.monotonic,*,include_candidate_groups=False):
     if mode not in {'constrained','unconstrained'}:
         raise ValueError('Explicit constrained/unconstrained mode required')
     if digest(settings.model_dump(mode='json')) != graph.settings_digest:
@@ -176,6 +191,10 @@ def decode(graph,settings,mode,clock=time.monotonic):
                'candidate_graph_digest':digest(graph.model_dump(mode='json')),
                'registered_blockers':list(settings.registered_blockers),'complete_schedule_verified':False,
                'scorable':False} # Development hypotheses are never formal evaluation output.
-    return {'canonical_output':canonical,'canonical_digest':digest(canonical),
-            'execution_metadata':{'elapsed_seconds':clock()-started,'capture_aliases':graph.capture_aliases,
-                                  'input_revision_provenance':list(graph.input_revision_provenance)}}
+    metadata={'elapsed_seconds':clock()-started,'capture_aliases':graph.capture_aliases,
+              'input_revision_provenance':list(graph.input_revision_provenance)}
+    if include_candidate_groups:
+        metadata['candidate_groups'] = dict(zip((event.candidate_id for event in (*events, *skeletons)),
+            (group.group_id for group, _ in sorted(selected_all, key=lambda item: item[0].group_id)
+             + sorted(unselected, key=lambda item: item[0].group_id)), strict=True))
+    return {'canonical_output':canonical,'canonical_digest':digest(canonical),'execution_metadata':metadata}

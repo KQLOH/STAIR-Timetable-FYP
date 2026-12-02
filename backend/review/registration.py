@@ -40,6 +40,9 @@ class FrozenM4Features:
         if config.settings_digest!=digest(self._settings.model_dump(mode='json')) or config.weights!=expected:
             raise ValueError('Frozen reconstruction and routing settings differ')
 
+    def routing_penalty(self, record, settings):
+        return sum(record['soft_magnitudes'][k]*w/100000000 for k,w in settings.soft_weights.items())
+
     def __call__(self,run,event,evidence,findings):
         from backend.review.binding import recover_selection
         from backend.reconstruction.scoring import score
@@ -53,10 +56,69 @@ class FrozenM4Features:
         if selection is None:return None
         record=score(group,selection,graph,settings)
         components=record['components']
-        penalty=sum(record['soft_magnitudes'][k]*w/100000000 for k,w in settings.soft_weights.items())
+        penalty=self.routing_penalty(record, settings)
         return RuntimeFeatures(revision_digest=digest(event.revision.model_dump(mode='json')),
             x=components['extraction']/10000,r=components['relations']/10000,
             c=components['completeness']/10000,penalty=penalty)
+
+
+class FrozenSpring2026Features(FrozenM4Features):
+    """Prospective D5 feature mapping, selected only by the amended research branch."""
+    provider_id = 'spring2026-capped-m4-features-v1'
+
+    def validate_configuration(self, config):
+        super().validate_configuration(config)
+        if config.penalty_weight != 1.0:
+            raise ValueError('Spring 2026 D5 requires fixed unit routing penalty')
+
+    def routing_penalty(self, record, settings):
+        from backend.reconstruction.scoring import capped_routing_penalty
+        return capped_routing_penalty(record)
+
+
+def routing_score(features, weights, penalty_weight):
+    """Calculate the registered clipped fixed-point score."""
+    from fractions import Fraction
+    values = (features.x, features.r, features.c)
+    if any(v is None and w for v, w in zip(values, weights)) or features.penalty is None and penalty_weight:
+        return None
+    weighted = sum(Fraction(str(v or 0))*w/10000 for v,w in zip(values,weights))
+    return max(Fraction(0),min(Fraction(1),weighted-Fraction(str(penalty_weight))*Fraction(str(features.penalty or 0))))
+
+
+def routing_facts(run, event, findings, base, spec, provider, *, graph, source, refs):
+    """Pure registered gate and score calculation. It issues no receipt or authority."""
+    group_id=dict(run.candidate_groups).get(event.candidate_id)
+    relevant=tuple(f for f in findings if not f.group_ids or group_id in f.group_ids)
+    pending=any(c in base.reason_codes for c in ('REVALIDATION_REQUIRED','INVALID_CORRECTION'))
+    source_reasons=set(base.source_routing.reason_codes) if base.source_routing else set()
+    unsafe_source=bool(source_reasons & {'MISSING_CORE_EVIDENCE','CORE_READING_AMBIGUOUS','UNOWNED_FIELD_EVIDENCE',
+        'RECURRENCE_EVIDENCE_INCOMPLETE','CONSTRAINT_FAILURE','CONSTRAINT_CHECK_INCOMPLETE',
+        'DUPLICATE_REQUIRES_RESOLUTION','SOURCE_DAY_DATE_CONFLICT','INCOMPLETE_RECONSTRUCTION'})
+    complete=run.search_status=='COMPLETE_FINITE_SEARCH' and dict(run.component_statuses).get(group_id)!='SEARCH_INCOMPLETE' and event.candidate_id not in run.unresolved_ids
+    valid=bool(graph and graph.settings_digest==spec.settings_digest and run.decoder_mode=='constrained' and complete and event.revision.core_fields_present and {'S01','S02','T01','R01'}<={f.rule_id for f in relevant} and all(f.passed is True for f in relevant if f.severity=='HARD') and not pending and not unsafe_source)
+    observations=event.revision.observations
+    ambiguous=[o for o in observations if o.state in {FieldState.UNRESOLVED,FieldState.CONFLICTING} or len(o.alternatives)>1]
+    by_field={o.field_name:o for o in observations}
+    missing={name for name in spec.required_accept_fields if name not in by_field or by_field[name].state==FieldState.MISSING}
+    known={s.evidence_id for s in refs if s.source_document_id==source.source_document_id}
+    trace=bool(event.identity.evidence_ids) and set(event.identity.evidence_ids)<=known and all(set(o.evidence_ids)<=known for o in observations) and any(o.evidence_ids for o in observations)
+    critical_ambiguity=bool(missing & {'recurrence','teaching_weeks','excluded_weeks'}) or any(o.field_name in {'recurrence','teaching_weeks','excluded_weeks'} for o in ambiguous)
+    duplicate=any(f.rule_id=='DUPLICATE_DIAGNOSTIC' and f.passed is False for f in relevant)
+    identity=event.identity.status=='CONFIRMED'
+    q=valid and trace and len({o.field_name for o in ambiguous}|missing)<=2 and identity and not critical_ambiguity and not duplicate
+    soft='STRUCTURE_CHECK_REQUIRED' in source_reasons or any(f.severity=='SOFT' and f.passed is not True for f in relevant)
+    unresolved=bool(ambiguous) or any(name not in by_field or not (by_field[name].state==FieldState.PRESENT or by_field[name].state in {FieldState.SOURCE_ABSENT,FieldState.NOT_APPLICABLE} and by_field[name].evidence_ids and by_field[name].justification) for name in spec.required_accept_fields)
+    try:
+        features=provider(run,event,refs,relevant) if valid else None
+        if features is not None:features=RuntimeFeatures.model_validate(features)
+    except (ValueError,KeyError,TypeError):features=None
+    score=None
+    if features is not None:
+        if features.revision_digest!=digest(event.revision.model_dump(mode='json')):valid=False
+        else:
+            score=routing_score(features,spec.weights,spec.penalty_weight)
+    return valid, identity and trace and not duplicate and not unresolved and not soft, q, score
 
 
 def locked(method):
@@ -172,39 +234,11 @@ class OperatingRegistry:
             if revision[0]<=previous[0] or str(event.revision.previous_revision_id)!=previous[1]:return base
         self._latest[scope]=revision
         refs=tuple(source_evidence if source_evidence is not None else graph.evidence if graph else ())
-        group_id=dict(run.candidate_groups).get(event.candidate_id)
-        relevant=tuple(f for f in findings if not f.group_ids or group_id in f.group_ids)
-        pending=any(c in base.reason_codes for c in ('REVALIDATION_REQUIRED','INVALID_CORRECTION'))
-        source_reasons=set(base.source_routing.reason_codes) if base.source_routing else set()
-        unsafe_source=bool(source_reasons & {'MISSING_CORE_EVIDENCE','CORE_READING_AMBIGUOUS','UNOWNED_FIELD_EVIDENCE',
-            'RECURRENCE_EVIDENCE_INCOMPLETE','CONSTRAINT_FAILURE','CONSTRAINT_CHECK_INCOMPLETE',
-            'DUPLICATE_REQUIRES_RESOLUTION','SOURCE_DAY_DATE_CONFLICT','INCOMPLETE_RECONSTRUCTION'})
-        complete=run.search_status=='COMPLETE_FINITE_SEARCH' and dict(run.component_statuses).get(group_id)!='SEARCH_INCOMPLETE' and event.candidate_id not in run.unresolved_ids
-        valid=bool(graph and graph.settings_digest==spec.settings_digest and run.decoder_mode=='constrained' and complete and event.revision.core_fields_present and {'S01','S02','T01','R01'}<={f.rule_id for f in relevant} and all(f.passed is True for f in relevant if f.severity=='HARD') and not pending and not unsafe_source)
-        observations=event.revision.observations
-        ambiguous=[o for o in observations if o.state in {FieldState.UNRESOLVED,FieldState.CONFLICTING} or len(o.alternatives)>1]
-        by_field={o.field_name:o for o in observations}
-        missing={name for name in spec.required_accept_fields if name not in by_field or by_field[name].state==FieldState.MISSING}
-        known={s.evidence_id for s in refs if s.source_document_id==source.source_document_id}
-        trace=bool(event.identity.evidence_ids) and set(event.identity.evidence_ids)<=known and all(set(o.evidence_ids)<=known for o in observations) and any(o.evidence_ids for o in observations)
-        critical_ambiguity=bool(missing & {'recurrence','teaching_weeks','excluded_weeks'}) or any(o.field_name in {'recurrence','teaching_weeks','excluded_weeks'} for o in ambiguous)
-        duplicate=any(f.rule_id=='DUPLICATE_DIAGNOSTIC' and f.passed is False for f in relevant)
-        identity=event.identity.status=='CONFIRMED'
-        q=valid and trace and len({o.field_name for o in ambiguous}|missing)<=2 and identity and not critical_ambiguity and not duplicate
-        soft='STRUCTURE_CHECK_REQUIRED' in source_reasons or any(f.severity=='SOFT' and f.passed is not True for f in relevant)
-        unresolved=bool(ambiguous) or any(name not in by_field or not (by_field[name].state==FieldState.PRESENT or by_field[name].state in {FieldState.SOURCE_ABSENT,FieldState.NOT_APPLICABLE} and by_field[name].evidence_ids and by_field[name].justification) for name in spec.required_accept_fields)
-        try:
-            features=self._provider(run,event,refs,relevant) if valid else None
-            if features is not None:features=RuntimeFeatures.model_validate(features)
-        except (ValueError,KeyError,TypeError):features=None
-        score=None
-        if features is not None:
-            if features.revision_digest!=digest(event.revision.model_dump(mode='json')):valid=False
-            elif all(v is not None or w==0 for v,w in zip((features.x,features.r,features.c),spec.weights)) and (features.penalty is not None or spec.penalty_weight==0):
-                score=max(Fraction(0),min(Fraction(1),sum(Fraction(str(v or 0))*w/10000 for v,w in zip((features.x,features.r,features.c),spec.weights))-Fraction(str(spec.penalty_weight))*Fraction(str(features.penalty or 0))))
+        valid, accept_eligible, q, score = routing_facts(
+            run, event, findings, base, spec, self._provider, graph=graph, source=source, refs=refs)
         route='ABSTAIN'
         if valid and score is not None:
-            if identity and trace and not duplicate and not unresolved and not soft and score>=Fraction(str(self._active['tau'])):route='ACCEPT'
+            if accept_eligible and score>=Fraction(str(self._active['tau'])):route='ACCEPT'
             elif q and score>=Fraction(str(REVIEW_FLOOR)):route='REVIEW'
         updates={'decision':DecisionStatus(route),'policy_profile':'m5-registered-v1','policy_version':'1.0','policy_digest':spec.checksum(),
             'registered_routing_eligible':route=='ACCEPT','registration_mode':self.mode,'registration_id':self._active['registration_id'],
@@ -239,7 +273,7 @@ class OperatingRegistry:
         return isinstance(signature,str) and hmac.compare_digest(signature,hmac.new(self._key,digest(body).encode(),hashlib.sha256).hexdigest())
 
 
-def _verify_runtime_files(config,files,evidence_root):
+def _verify_runtime_files(config,files,evidence_root,*,frozen_code_root=None):
     """Hash manifests transitively, so editing code cannot leave a valid freeze."""
     from backend.research.integrity import safe_path,file_sha256
     roots={'project':Path(__file__).resolve().parents[2],'evidence':Path(evidence_root).resolve()}
@@ -253,7 +287,20 @@ def _verify_runtime_files(config,files,evidence_root):
         try:manifest=json.loads(path.read_text(encoding='utf-8'))
         except (UnicodeError,ValueError):manifest=None
         if name=='code' and (not isinstance(manifest,dict) or manifest.get('schema')!='freeze-file-set-v1'):
-            raise ValueError('Code freeze must enumerate the actual runtime files')
+            # The accepted Spring 2026 PRE-02 runner predates the generic file
+            # set schema. Its immutable ledger already enumerates every actual
+            # backend file, runner and acquisition helper. Validate these exact
+            # hashes against the separately loaded production snapshot; never
+            # rewrite its manifest or silently accept the current working tree.
+            snapshot=Path(frozen_code_root).resolve() if frozen_code_root is not None else None
+            if (snapshot is None or not any(snapshot.is_relative_to(root) for root in roots.values())
+                    or not isinstance(manifest,dict) or set(manifest)!={'files','runner','acquisition_tools'}
+                    or not manifest['files']):
+                raise ValueError('Code freeze must enumerate the actual runtime files')
+            for item in [*manifest['files'],manifest['runner'],*manifest['acquisition_tools']]:
+                child=safe_path(snapshot,item['path']);sha=item['sha256']
+                if file_sha256(child)!=sha:raise ValueError('Selected production snapshot member changed')
+                verified[str(child)]=sha
         if isinstance(manifest,dict) and manifest.get('schema')=='freeze-file-set-v1':
             if not manifest.get('files'):raise ValueError('Empty file freeze')
             for item in manifest['files']:
