@@ -94,12 +94,23 @@ def finalize_revision(event):
         'revision_id': uuid5(NAMESPACE_URL, 'source-bound-revision-v2:'+digest(body))})})
 
 
-def decode_page(frame, settings: Settings, configuration, gold_fields):
+def decode_page(frame, settings: Settings, configuration, gold_fields, *, include_predecision=False):
     graph = graph_for_frame(frame, settings)
     result = decode(graph, settings, 'constrained', include_candidate_groups=True)
     output = result['canonical_output']
+    metadata = {}
+    if include_predecision:
+        metadata['predecision'] = {
+            'group_ids': tuple(group.group_id for group in graph.groups),
+            'candidate_groups': result['execution_metadata'].get('candidate_groups', {}),
+            'group_status': {group_id: component['status'] for component in (output or {}).get('components', ())
+                             for group_id in component['group_ids']},
+            'graph_digest': digest(graph.model_dump(mode='json')),
+        }
     if output is None:
-        return {'predictions': [], 'routing': [], 'events': (), 'bundle': None, 'status': result['status']}
+        bundle = (CalendarInput(packet=CanonicalTimetable(source=graph.source), reconstruction_status=result['status'])
+                  if include_predecision else None)
+        return {'predictions': [], 'routing': [], 'events': (), 'bundle': bundle, 'status': result['status'], **metadata}
     decoded = CanonicalTimetable.model_validate(output['packet'])
     provider = FrozenSpring2026Features(settings)
     provider.validate_configuration(configuration)
@@ -174,7 +185,7 @@ def decode_page(frame, settings: Settings, configuration, gold_fields):
     bundle = CalendarInput(packet=decoded.model_copy(update={'events': events, 'evidence': graph.evidence}),
                            reconstruction_status=output['status'], context=extra)
     return {'predictions': [project_event(event, frame['scope'], gold_fields) for event in decoded.events],
-            'routing': routing, 'events': tuple(events), 'bundle': bundle, 'status': output['status']}
+            'routing': routing, 'events': tuple(events), 'bundle': bundle, 'status': output['status'], **metadata}
 
 
 def payload_digest(payload):

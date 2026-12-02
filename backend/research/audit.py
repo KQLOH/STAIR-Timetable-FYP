@@ -86,21 +86,31 @@ def prepare_audit(pages: tuple[SourcePage, ...], policy: AuditPolicy, finalized_
                        predecessor_sample_digest=record_digest(previous_sample) if previous_sample else None)
 
 
-def audit_progress(sample: AuditSample | None, workflows: tuple[PageWorkflow, ...], pages: tuple[SourcePage, ...]) -> dict:
+def audit_progress(sample: AuditSample | None, workflows: tuple[PageWorkflow, ...], pages: tuple[SourcePage, ...],
+                   *, authorized_team_actors: tuple[str, ...] = ()) -> dict:
     """Count actual valid workflow records, never legacy page-status flags."""
     selected = set(sample.page_ids) if sample else set()
     verified = [w for w in workflows if w.page_id in selected and w.state == WorkflowState.INDEPENDENTLY_VERIFIED
                 and w.verification is not None and w.final_inventory is not None and _latest(w, "INDEPENDENT") is not None and validate_history(w)]
+    team_verified = [w for w in workflows if w.page_id in selected and w.state == WorkflowState.MANUALLY_VERIFIED_REFERENCE
+                     and w.verification is not None and w.verification.actor_id in authorized_team_actors
+                     and w.final_inventory is not None and _latest(w, 'PRIMARY') is not None
+                     and any(a.role == 'PRIMARY' and a.actor_id == w.verification.actor_id for a in w.assignments)
+                     and validate_history(w)]
+    completed = [*verified, *team_verified]
     by_page = {p.page_id: p for p in pages}
     return {
         "selected_pages": len(selected), "independently_audited_pages": len({w.page_id for w in verified}),
-        "verified_sessions": sum(sum(s.disposition == "IN_SCOPE" for s in w.final_inventory.sessions) for w in verified),
-        "audited_fields": sum(len(label.revision.observations) for w in verified for label in _latest(w, "INDEPENDENT").labels),
+        "team_verified_audit_pages": len({w.page_id for w in team_verified}),
+        "verification_basis": "D2_AUTHORIZED_TEAM" if team_verified else "INDEPENDENT_WORKFLOWS",
+        "verified_sessions": sum(sum(s.disposition == "IN_SCOPE" for s in w.final_inventory.sessions) for w in completed),
+        "audited_fields": sum(len(label.revision.observations) for w in completed
+                              for label in _latest(w, "INDEPENDENT" if w in verified else "PRIMARY").labels),
         "page_progress": [{"page_id": w.page_id, "state": w.state.value,
                            "source_sessions": len(w.final_inventory.sessions),
                            "excluded_sessions": sum(s.disposition == "EXCLUDED_AMBIGUOUS" for s in w.final_inventory.sessions),
-                           "non_event_regions": sum(r.kind == "NON_EVENT" for r in w.final_inventory.regions)} for w in verified],
-        "by_partition": dict(Counter(by_page[w.page_id].partition for w in verified if w.page_id in by_page)),
+                           "non_event_regions": sum(r.kind == "NON_EVENT" for r in w.final_inventory.regions)} for w in completed],
+        "by_partition": dict(Counter(by_page[w.page_id].partition for w in completed if w.page_id in by_page)),
         "unresolved_disagreements": sum(len(w.disagreements) - len(w.adjudications) for w in workflows if w.page_id in selected),
-        "status": "COMPLETE" if sample is not None and len(verified) == len(selected) == 29 else "INCOMPLETE",
+        "status": "COMPLETE" if sample is not None and len(completed) == len(selected) == 29 else "INCOMPLETE",
     }

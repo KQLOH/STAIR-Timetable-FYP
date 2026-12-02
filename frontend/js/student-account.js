@@ -101,8 +101,9 @@
     }
     async function action(run, control) {
         if(control?.disabled)return;
+        const hadFocus=document.activeElement===control;
         if(control)control.disabled=true;
-        try {await run();}catch(error){status(error.message,true);}
+        try {await run(hadFocus);}catch(error){status(error.message,true);}
         finally {if(control)control.disabled=control.dataset.keepDisabled==='true';}
     }
     function download(value,name) {
@@ -361,7 +362,9 @@
             }
             if(valid)details.append(node('small','Saved date settings available. You can replace them for this selection.'));
             if(batchProblems.has(task.task_id))details.append(node('p',batchProblems.get(task.task_id),'student-status error'));
-            actions.append(button('Edit class',()=>studentEditor.open(task.current_event.candidate_id)));
+            const edit=button('Edit class',()=>studentEditor.open(task.current_event.candidate_id));
+            edit.dataset.editCandidate=task.current_event.candidate_id;
+            actions.append(edit);
             row.append(input,details,actions);container.append(row);
         }
     }
@@ -472,12 +475,14 @@
             }catch(error){status('The outcome is uncertain. Refresh saved state and use Check saved result before trying again. '+error.message,true);throw error;}
             finally{apply.disabled=true;}
         },'primary');apply.disabled=true;
-        const approveButton=button('Approve this preview',async()=>{
+        const approveButton=button('Approve this preview',async hadFocus=>{
             if(!check.checked || currentPlan?.id!==plan.id)throw Error('Check the confirmation box for this preview.');
             await api('/api/student/calendar/approve',{plan_id:plan.id,confirmed:true});
             if(currentPlan?.id!==plan.id || expected!==planGeneration)return;
             currentPlan.approved=true;
+            const moveFocus=document.activeElement===approveButton || (hadFocus && document.activeElement===document.body);
             apply.disabled=false;check.disabled=true;approveButton.hidden=true;status('Preview approved. Apply the approved changes within ten minutes.');
+            if(moveFocus)apply.focus();
         });
         check.addEventListener('change',()=>{approveButton.disabled=!check.checked;});approveButton.disabled=true;
         actions.append(approveButton,apply);panel.append(list,confirmation,actions);status('Preview ready. Check every change before approving.');

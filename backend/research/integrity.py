@@ -62,7 +62,8 @@ def source_for_page(sources: tuple[SourceTimetable, ...], page: SourcePage) -> S
     return matches[0] if len(matches) == 1 else None
 
 
-def check_sources(sources: tuple[SourceTimetable, ...], pages: tuple[SourcePage, ...]) -> tuple[Finding, ...]:
+def check_sources(sources: tuple[SourceTimetable, ...], pages: tuple[SourcePage, ...], *,
+                  approved_source_subset: bool = False) -> tuple[Finding, ...]:
     findings = []
     ids = [s.source_id for s in sources]
     if not sources:
@@ -88,11 +89,19 @@ def check_sources(sources: tuple[SourceTimetable, ...], pages: tuple[SourcePage,
         elif source.timezone_conversion_scope == "DISABLED_UNRESOLVED" and not source.timezone_evidence_ids:
             findings.append(Finding(code="TIMEZONE_CONVERSION_EXCLUSION_UNDOCUMENTED"))
         members = [p for p in pages if source_for_page(sources, p) == source]
-        if source.page_count is not None and len(members) != source.page_count:
-            findings.append(Finding(code="SOURCE_PAGE_COUNT_MISMATCH"))
         numbers = [p.page_number for p in members]
-        if source.page_count is not None and set(numbers) != set(range(1, source.page_count + 1)):
-            findings.append(Finding(code="SOURCE_PAGE_NUMBER_COVERAGE_MISMATCH"))
+        if source.page_count is not None:
+            physical_pages = set(range(1, source.page_count + 1))
+            if approved_source_subset:
+                # The signed allocation verifies which subset is required.
+                # Keep original PDF numbering and reject repeated/out-of-range entries.
+                if len(numbers) != len(set(numbers)) or not set(numbers) <= physical_pages:
+                    findings.append(Finding(code="SOURCE_PAGE_NUMBER_COVERAGE_MISMATCH"))
+            else:
+                if len(members) != source.page_count:
+                    findings.append(Finding(code="SOURCE_PAGE_COUNT_MISMATCH"))
+                if set(numbers) != physical_pages:
+                    findings.append(Finding(code="SOURCE_PAGE_NUMBER_COVERAGE_MISMATCH"))
     for page in pages:
         if source_for_page(sources, page) is None:
             findings.append(Finding(code="UNKNOWN_PAGE_SOURCE"))

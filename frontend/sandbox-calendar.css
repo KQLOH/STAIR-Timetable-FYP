@@ -11,7 +11,7 @@
 .sc-view-buttons [aria-pressed=true] {background:#fff;color:#205e56;border-color:#b3ccc7;box-shadow:0 1px 4px #10263f13}
 .sc-filters {display:flex;flex-wrap:wrap;gap:16px;margin:20px 0}
 .sc-filters label {display:grid;gap:7px;font-size:.9rem;font-weight:600;flex:1 1 170px;min-width:0}
-.sc-filters input,.sc-filters select {width:100%;min-height:42px;padding:9px 12px;border:1px solid #abb8c8;border-radius:8px;background:white;color:#10263f;font:inherit}
+.sc-filters input,.sc-filters select {width:100%;min-height:42px;padding:9px 12px;border:1px solid #6b7788;border-radius:8px;background:white;color:#10263f;font:inherit}
 .sc-legend {display:flex;align-items:center;flex-wrap:wrap;gap:14px;font-size:.9rem}
 .sc-legend label {display:flex;align-items:center;gap:7px}
 .sc-legend input {width:18px;height:18px;accent-color:#377f72}

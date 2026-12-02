@@ -18,8 +18,15 @@ REQUIRED_FREEZE_KINDS = {"gold_manifest", "source_manifest", "source_inventory",
 
 
 def assess_pre01(bundle: ResearchBundle, evidence_root: Path) -> ReadinessReport:
-    findings = list(check_sources(bundle.sources, bundle.pages))
-    findings.extend(check_splits(bundle.pages))
+    return _assess_pre01(bundle, evidence_root)
+
+
+def _assess_pre01(bundle: ResearchBundle, evidence_root: Path, *, amended_scope=None) -> ReadinessReport:
+    findings = list(check_sources(bundle.sources, bundle.pages, approved_source_subset=amended_scope is not None))
+    staged = amended_scope is not None and amended_scope.stage == 'development'
+    findings.extend(check_splits(bundle.pages, registered_allocation=amended_scope is None))
+    if amended_scope is not None:
+        findings.extend(amended_scope.check_membership(bundle))
     findings.extend(check_artifacts(evidence_root, bundle.artifacts))
     if bundle.origin != "AUTHENTIC":
         findings.append(Finding(code="SYNTHETIC_INPUT_NOT_RESEARCH_EVIDENCE"))
@@ -111,7 +118,12 @@ def assess_pre01(bundle: ResearchBundle, evidence_root: Path) -> ReadinessReport
                 findings.append(Finding(code="GOLD_SOURCE_SESSION_BIJECTION_MISSING"))
             for label in labels:
                 states = {o.field_name: o.state for o in label.revision.observations}
-                if not label.revision.core_fields_present or any(states[k] not in {FieldState.PRESENT, FieldState.SOURCE_ABSENT, FieldState.NOT_APPLICABLE} for k in REGISTERED_CONDITIONAL_FIELDS):
+                session_id = dict(workflow.label_session_bindings).get(label.label_id)
+                conditional = REGISTERED_CONDITIONAL_FIELDS
+                if (amended_scope is not None and amended_scope.allows_unknown_venue(page, session_id, workflow.verification, artifacts)
+                        and states["location"] == FieldState.UNRESOLVED and label.revision.content.location is None):
+                    conditional = conditional - {"location"}
+                if not label.revision.core_fields_present or any(states[k] not in {FieldState.PRESENT, FieldState.SOURCE_ABSENT, FieldState.NOT_APPLICABLE} for k in conditional):
                     findings.append(Finding(code="GOLD_FIELD_INCOMPLETE"))
                 if has_unresolved_placeholder(label.revision):
                     findings.append(Finding(code="GOLD_SOURCE_PLACEHOLDER_UNRESOLVED"))
@@ -133,27 +145,30 @@ def assess_pre01(bundle: ResearchBundle, evidence_root: Path) -> ReadinessReport
     elif verified_count == 0:
         findings.append(Finding(code="GOLD_RETAINED_EVENT_SET_EMPTY"))
 
-    progress = audit_progress(bundle.audit_sample, bundle.workflows, bundle.pages)
-    if bundle.audit_policy is None or bundle.audit_policy.approval is None:
+    team_actors = getattr(amended_scope, 'authorized_team_actors', ()) if not staged else ()
+    progress = audit_progress(bundle.audit_sample, bundle.workflows, bundle.pages,
+                              authorized_team_actors=team_actors)
+    if not staged and (bundle.audit_policy is None or bundle.audit_policy.approval is None):
         findings.append(Finding(code="AUDIT_SPEC_UNAPPROVED"))
-    else:
+    elif not staged:
         require_attestation_proof(bundle.audit_policy.approval, "audit_policy_approval", "AUDIT_POLICY_APPROVAL_EVIDENCE_MISSING")
         if bundle.audit_policy.registered_spec_artifact_id not in artifacts:
             findings.append(Finding(code="AUDIT_REGISTERED_SPEC_EVIDENCE_MISSING"))
-    if bundle.audit_sample is None:
+    if not staged and bundle.audit_sample is None:
         findings.append(Finding(code="AUDIT_SAMPLE_NOT_FINALIZED"))
-    elif bundle.audit_policy is not None:
+    elif not staged and bundle.audit_policy is not None:
         try:
-            recomputed = prepare_audit(bundle.pages, bundle.audit_policy, bundle.audit_sample.finalized_by,
+            audit_pages = amended_scope.audit_pages(bundle.pages) if amended_scope is not None else bundle.pages
+            recomputed = prepare_audit(audit_pages, bundle.audit_policy, bundle.audit_sample.finalized_by,
                                       version=bundle.audit_sample.version)
             if (recomputed.page_ids != bundle.audit_sample.page_ids or recomputed.dependency_groups != bundle.audit_sample.dependency_groups
                     or recomputed.policy_digest != bundle.audit_sample.policy_digest or recomputed.frame_digest != bundle.audit_sample.frame_digest):
                 findings.append(Finding(code="AUDIT_SAMPLE_REPRODUCIBILITY_MISMATCH"))
         except AuditError as error:
             findings.append(Finding(code=str(error)))
-    if progress["status"] != "COMPLETE":
+    if not staged and progress["status"] != "COMPLETE":
         findings.append(Finding(code="INDEPENDENT_AUDIT_INCOMPLETE"))
-    if progress["by_partition"].get("test", 0) == 0:
+    if not staged and progress["by_partition"].get("test", 0) == 0:
         findings.append(Finding(code="HELDOUT_AUDIT_REPRESENTATION_MISSING"))
 
     if bundle.access_history_review is None:
@@ -172,15 +187,16 @@ def assess_pre01(bundle: ResearchBundle, evidence_root: Path) -> ReadinessReport
 
     requirements = ((bundle.guide_artifact_id, "annotation_guide", "ANNOTATION_GUIDE_MISSING"),
                     (bundle.field_registry_artifact_id, "field_registry", "FIELD_REGISTRY_MISSING"),
-                    (bundle.split_generator_artifact_id, "split_generator", "SPLIT_GENERATOR_EVIDENCE_MISSING"),
-                    (bundle.split_manifest_artifact_id, "split_manifest", "SPLIT_MANIFEST_EVIDENCE_MISSING"),
+                    (bundle.split_manifest_artifact_id, "split_manifest", "SPLIT_MANIFEST_EVIDENCE_MISSING"))
+    if not staged:
+        requirements += ((bundle.split_generator_artifact_id, "split_generator", "SPLIT_GENERATOR_EVIDENCE_MISSING"),
                     (bundle.split_generation_record_artifact_id, "split_generation_record", "SPLIT_GENERATION_REPRODUCIBILITY_UNPROVEN"),
                     (bundle.simulation_artifact_id, "audit_simulation", "FINITE_FRAME_SIMULATION_MISSING"),
                     (bundle.agreement_artifact_id, "agreement", "PRE_ADJUDICATION_AGREEMENT_MISSING"))
     for artifact_id, kind, code in requirements:
         if artifact_id not in artifacts or artifacts[artifact_id].kind != kind:
             findings.append(Finding(code=code))
-    if bundle.split_generation_record_artifact_id in artifacts:
+    if not staged and bundle.split_generation_record_artifact_id in artifacts:
         try:
             generation = json.loads(safe_path(evidence_root, artifacts[bundle.split_generation_record_artifact_id].relative_path).read_text(encoding="utf-8"))
             generator = artifacts[bundle.split_generator_artifact_id]
@@ -188,18 +204,21 @@ def assess_pre01(bundle: ResearchBundle, evidence_root: Path) -> ReadinessReport
             reproduction = artifacts[generation["reproduction_artifact_id"]]
             reproduced = json.loads(safe_path(evidence_root, reproduction.relative_path).read_text(encoding="utf-8"))
             expected_assignments = {p.page_id: p.partition for p in bundle.pages}
-            if (generation.get("seed") != 20260831 or generation.get("generator_sha256") != generator.sha256
+            split_seed = amended_scope.split_seed if amended_scope is not None else 20260831
+            if (generation.get("seed") != split_seed or generation.get("generator_sha256") != generator.sha256
                     or generation.get("manifest_sha256") != manifest.sha256 or reproduction.kind != "split_reproduction"
                     or reproduced.get("assignments") != expected_assignments):
                 findings.append(Finding(code="SPLIT_GENERATION_REPRODUCIBILITY_MISMATCH"))
         except (OSError, ValueError, KeyError, TypeError):
             findings.append(Finding(code="SPLIT_GENERATION_REPRODUCIBILITY_MISMATCH"))
-    if bundle.simulation_artifact_id in artifacts:
+    if not staged and bundle.simulation_artifact_id in artifacts:
         try:
             simulation = json.loads(safe_path(evidence_root, artifacts[bundle.simulation_artifact_id].relative_path).read_text(encoding="utf-8"))
             digest_body = {k: v for k, v in simulation.items() if k != "output_digest"}
+            frame_pages = (sum(p.timetable_bearing is True for p in amended_scope.audit_pages(bundle.pages))
+                           if amended_scope is not None else 168)
             if (simulation.get("output_digest") != record_digest(digest_body) or simulation.get("seed") != 20260903
-                    or simulation.get("frame_pages") != 168 or simulation.get("sample_digest") != record_digest(bundle.audit_sample)
+                    or simulation.get("frame_pages") != frame_pages or simulation.get("sample_digest") != record_digest(bundle.audit_sample)
                     or {s.get("affected_page_percent") for s in simulation.get("scenarios", [])} != {5, 10, 20}
                     or any(s.get("iterations") != 100000 for s in simulation.get("scenarios", []))):
                 findings.append(Finding(code="FINITE_FRAME_SIMULATION_INVALID"))
@@ -209,7 +228,8 @@ def assess_pre01(bundle: ResearchBundle, evidence_root: Path) -> ReadinessReport
         findings.append(Finding(code="GOLD_FREEZE_MISSING"))
     else:
         findings.extend(check_artifacts(evidence_root, bundle.gold_freeze.artifacts))
-        if not REQUIRED_FREEZE_KINDS.issubset(a.kind for a in bundle.gold_freeze.artifacts):
+        required = REQUIRED_FREEZE_KINDS - {'audit_sample', 'agreement'} if staged else REQUIRED_FREEZE_KINDS
+        if not required.issubset(a.kind for a in bundle.gold_freeze.artifacts):
             findings.append(Finding(code="GOLD_FREEZE_ARTIFACT_SET_INCOMPLETE"))
         if len({a.kind for a in bundle.gold_freeze.artifacts}) != len(bundle.gold_freeze.artifacts):
             findings.append(Finding(code="DUPLICATE_FREEZE_ARTIFACT_KIND"))
@@ -251,4 +271,6 @@ def assess_pre01(bundle: ResearchBundle, evidence_root: Path) -> ReadinessReport
         timetable_pages_by_partition=tuple(sorted(Counter(p.partition for p in bundle.pages).items())),
         source_sessions=sum(len(i.sessions) for i in bundle.inventories), verified_reference_sessions=verified_count,
         independently_audited_pages=progress["independently_audited_pages"], historical_access_records=len(bundle.history_access),
-        independent_audit_basis="explicit workflow records; legacy flags ignored", input_digest=record_digest(bundle))
+        independent_audit_basis=("D2-authorized HS/KQ team source verification; not independent blind review"
+                                 if progress.get('team_verified_audit_pages') else "explicit workflow records; legacy flags ignored"),
+        input_digest=record_digest(bundle))

@@ -20,6 +20,9 @@ def main(argv=None) -> int:
     choice.add_argument("--baseline-root", type=Path, help="Read the fixed metadata allowlist; no labels or predictions")
     choice.add_argument("--bundle", type=Path, help="Approved preparation bundle; never a prediction output")
     command.add_argument("--evidence-root", type=Path, help="Required with --bundle; files are hash checked inside this root")
+    command.add_argument('--amendment', type=Path, help='Actual recorded Spring 2026 amendment')
+    command.add_argument('--trusted-amendment-sha256', help='Digest obtained independently from the recorded agreement')
+    command.add_argument('--amended-stage', choices=('development', 'corpus'), default='corpus')
     args = parser.parse_args(argv)
     try:
         if args.baseline_root:
@@ -31,7 +34,16 @@ def main(argv=None) -> int:
             root = args.evidence_root
             bundle = ResearchBundle.model_validate_json(args.bundle.read_text(encoding="utf-8"))
             observation = {"mode": "PREPARATION_BUNDLE_EVIDENCE_CHECK"}
-        report = assess_pre01(bundle, root)
+        if args.amendment or args.trusted_amendment_sha256:
+            if not args.bundle or not args.amendment or not args.trusted_amendment_sha256:
+                parser.error('An amended check needs the evidence bundle, amendment and externally trusted digest')
+            from backend.research.spring2026_release import verify_pre01
+            _, report = verify_pre01(bundle, root, args.amendment, args.trusted_amendment_sha256, stage=args.amended_stage)
+            observation['amended_stage'] = args.amended_stage
+        else:
+            if args.amended_stage != 'corpus':
+                parser.error('Development-only closure requires an approved amendment')
+            report = assess_pre01(bundle, root)
         result = {"report": report.model_dump(mode="json"), "observation": observation}
         # Keep inconsistent legacy gold claims explicit; never use them as proof.
         claims = observation.get("legacy_claims_not_verification", {})

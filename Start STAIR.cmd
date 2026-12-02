@@ -1,13 +1,8 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-if not exist ".venv\Scripts\python.exe" (
-  echo STAIR needs its Python environment. Follow the installation steps in README.md.
-  pause
-  exit /b 1
-)
-".venv\Scripts\python.exe" -B tools\run_student_app.py --open-browser
+call "%~dp0tools\start_student_app.cmd" registered-accept
 if errorlevel 1 (
-  echo STAIR could not start. Check whether another STAIR window is already using port 8020.
+  echo STAIR did not start. Read the startup message above. Existing servers were not stopped.
   pause
 )

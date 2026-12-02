@@ -55,7 +55,11 @@
             if(this.saving || this.review.busy)return;
             if(this.dirty() && !global.confirm('Discard the unsaved edit and select another class?'))return;
             const sequence=++this.openSequence, source=this.getSource().packet;
-            this.candidateId=candidateId;this.openSource=source?.source;this.openRunId=this.review.selectedRunId;this.review.openDialog();
+            const launcher=global.document.activeElement;
+            const editScope=launcher?.dataset.editCandidate===candidateId ? launcher.parentElement.closest('[id]') : null;
+            const replacement=editScope ? () => [...editScope.querySelectorAll('button[data-edit-candidate]')]
+                .find(button=>button.dataset.editCandidate===candidateId) : null;
+            this.candidateId=candidateId;this.openSource=source?.source;this.openRunId=this.review.selectedRunId;this.review.openDialog(replacement);
             $('studentFeedback').textContent='Opening class…';$('studentReason').value='';$('studentConfirmed').checked=false;
             $('studentValue').value='';$('studentEvidence').replaceChildren();$('studentCrop').replaceChildren();
             const event=source?.events.find(e=>e.candidate_id===candidateId);

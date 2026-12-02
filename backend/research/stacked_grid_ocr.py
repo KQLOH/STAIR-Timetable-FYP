@@ -27,6 +27,17 @@ DAY_ALIAS = ('mo', 'tu', 'we', 'th', 'fr', 'sa', 'su')
 CLOCK = re.compile(r'(?<!\d)([0-2]?\d)\s*[:.;]\s*([0-5]\d)(?!\d)')
 COMMON_ROOM = re.compile(r'^(?:[A-Z]{1,4}\s*[-–]\s*\d{1,3}[A-Z]?|[A-Z]-?\d{1,3})$', re.I)
 
+def adaptive_source_tile(tile):
+    """Fixed Sauvola25/k.2 on the supplied raster only; no source enrichment."""
+    values=np.asarray(tile.convert('L'),dtype=np.float64);window=25;r=window//2
+    padded=np.pad(values,((r,r),(r,r)),mode='reflect')
+    def average(a):
+        integral=np.pad(a,((1,0),(1,0))).cumsum(0).cumsum(1)
+        return (integral[window:,window:]-integral[:-window,window:]-integral[window:,:-window]+integral[:-window,:-window])/(window*window)
+    mean=average(padded);std=np.sqrt(np.maximum(0,average(padded*padded)-mean*mean))
+    threshold=mean*(1+.2*(std/128-1))
+    return Image.fromarray(np.where(values>threshold,255,0).astype('uint8'))
+
 
 def crop_reader(image, crops, *, digits=False, character_only=False, body_policy=None):
     """Keep each word attached to the source crop and relative baseline."""
@@ -56,6 +67,8 @@ def crop_reader(image, crops, *, digits=False, character_only=False, body_policy
             tile = Image.fromarray(grey)
         else:
             tile = tile.convert('L')
+        if policy.get('adaptive_binarization')=='sauvola25-k02':
+            tile=adaptive_source_tile(tile)
         tile = tile.resize((max(1, round(tile.width*scale)), max(1, round(tile.height*scale))))
         tiles.append((key, box, tile))
     width = max(tile.width for _, _, tile in tiles) + 30
@@ -196,7 +209,7 @@ def occupied_regions(image, xs, ys, days, *, robust=False):
     return crops
 
 
-def read_groups(image, page, *, body_image=None, body_policy=None, robust=False):
+def read_groups(image, page, *, body_image=None, body_policy=None, robust=False, defer_clock=False):
     xs, ys, geometry_method = coordinate_bands(image, page, robust=robust)
     if robust:
         # Source-measured slot width determines sampling, not an answer label.
@@ -222,12 +235,12 @@ def read_groups(image, page, *, body_image=None, body_policy=None, robust=False)
             for key,value in observed.items():
                 value['bbox']=[v/(sx if j%2==0 else sy) for j,v in enumerate(value['bbox'])]
             if len(observed)>len(days):days=observed
-    if axis['status'] != 'RESOLVED_UNIQUE' or len(days) < 4:
+    if not axis.get('observations') or len(days) < 4 or (axis['status'] != 'RESOLVED_UNIQUE' and not defer_clock):
         return {'axis': axis, 'day_crops': days, 'regions': [], 'status': 'BLOCKED_AXIS_OR_WEEKDAY',
                 'geometry_method': geometry_method}
     crops = occupied_regions(image, xs, ys, days, robust=robust)
     if body_image is None:
-        words = crop_reader(image, crops)
+        words = crop_reader(image, crops,body_policy=body_policy)
     else:
         sx, sy = body_image.width/image.width, body_image.height/image.height
         if not 1.95 <= sx <= 2.05 or not 1.95 <= sy <= 2.05:
@@ -249,14 +262,14 @@ def read_groups(image, page, *, body_image=None, body_policy=None, robust=False)
             continue
         venue = lines[-1] if len(lines) >= 2 and COMMON_ROOM.fullmatch(lines[-1]) else None
         course = ' '.join(lines[:-1] if venue else lines)
-        intervals = axis['intervals']
-        first, last = intervals[left-1], intervals[right-2]
-        regions.append({'day': column_row, 'start': first[0], 'end': last[1], 'course': course,
+        intervals = axis.get('intervals')
+        regions.append({'day': column_row, 'start': intervals[left-1][0] if intervals else None,
+                        'end': intervals[right-2][1] if intervals else None, 'course': course,
                         'venue': venue, 'raw': '\n'.join(lines), 'bbox': box, 'slots': [left, right-1],
                         'ocr_words': words[key], 'field_status': 'OCR_READING_NOT_HUMAN_VERIFIED'})
     return {'axis': axis, 'day_crops': days, 'regions': regions, 'status': 'COMPLETED',
             'geometry_method': geometry_method,
-            'body_preprocessing': (body_policy or BODY_POLICY) if body_image else 'original-raster-greyscale'}
+            'body_preprocessing': (body_policy or BODY_POLICY) if body_image is not None or body_policy is not None else 'original-raster-greyscale'}
 
 
 def evidence_for(packet, kind, box, raw):
@@ -266,7 +279,8 @@ def evidence_for(packet, kind, box, raw):
                         y1=box[3], coordinate_space='PIXELS'), transformations=(PROFILE,))
 
 
-def stacked_graph(packet, readings, settings, *, body_confidence=False, source_field_segmentation=False):
+def stacked_graph(packet, readings, settings, *, body_confidence=False, source_field_segmentation=False,
+                  defer_clock=False, explicit_24=False):
     """Bind a completed stacked reading to its common P1/B3 candidate graph."""
     if readings['status'] != 'COMPLETED':
         raise ValueError('Stacked reading never completed')
@@ -275,6 +289,13 @@ def stacked_graph(packet, readings, settings, *, body_confidence=False, source_f
     for slot in readings['axis']['observations']:
         raw_text = ' / '.join(reading['raw'] or '[unreadable]' for reading in slot['readings'])
         header_spans[slot['columns'][0]] = evidence_for(packet, 'clock', slot['bbox'], raw_text)
+    boundary_domains = None
+    if defer_clock:
+        from backend.research.deferred_axis import boundary_readings
+        observations = readings['axis']['observations']
+        if len(header_spans) != len(observations) or not header_spans:
+            raise ValueError('CLOCK_BOUNDARY_GEOMETRY_INVALID')
+        boundary_domains = boundary_readings(observations, explicit_24=explicit_24)
     day_spans = {day: evidence_for(packet, 'day', data['bbox'], data['raw'])
                  for day, data in readings['day_crops'].items()}
     evidence = {span.evidence_id: span for span in (*graph.evidence, *header_spans.values(), *day_spans.values())}
@@ -309,6 +330,25 @@ def stacked_graph(packet, readings, settings, *, body_confidence=False, source_f
                        graph.context, shared=True, value=region['day'])]
         for field, slot, value in [('start_time', first, region['start']), ('end_time', last, region['end'])]:
             axis_span = header_spans[slot]
+            if boundary_domains is not None:
+                end = field == 'end_time'
+                domain = boundary_domains[slot + int(end), end]
+                for clock, witnesses in domain.items():
+                    witness_slot, side, raw = witnesses[0]
+                    span = header_spans[witness_slot]
+                    offset = span.raw_text.rsplit(' / ', 1)[0] if side else ''
+                    start = len(offset) + 3 if side else 0
+                    node = _node(packet.source, span, field, raw, start, start + len(raw),
+                                 graph.context, shared=True, value=clock)
+                    nodes.append(node.model_copy(update={
+                        'evidence_ids': tuple(sorted({header_spans[i].evidence_id for i, _, _ in witnesses})),
+                        'transformations': (*node.transformations, 'time-pair:' + key, 'deferred-printed-clock'),
+                    }))
+                if not domain:
+                    node = _node(packet.source, axis_span, field, axis_span.raw_text, 0,
+                                 len(axis_span.raw_text), graph.context, shared=True)
+                    nodes.append(node.model_copy(update={'state': FieldState.UNRESOLVED, 'value': None}))
+                continue
             node = _node(packet.source, axis_span, field, axis_span.raw_text, 0, len(axis_span.raw_text),
                          graph.context, shared=True, value=value)
             nodes.append(node.model_copy(update={'evidence_ids': tuple(sorted(header_spans[i].evidence_id for i in header_spans)),

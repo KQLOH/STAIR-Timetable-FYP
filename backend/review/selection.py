@@ -3,7 +3,7 @@ from datetime import datetime,timezone
 from fractions import Fraction
 from typing import Literal
 from math import isfinite
-from pydantic import Field,model_validator
+from pydantic import Field,model_validator,model_serializer
 from backend.models.evidence import ContractModel
 from backend.reconstruction.models import digest
 from backend.review.operating_point import ValidationInput,ValidationRow,select_operating_point
@@ -49,6 +49,14 @@ class DevelopmentRow(ValidationRow):
     review_eligible: bool
     unresolved_soft_issue: bool=False
     harmful_final_state: bool=False
+    harmful_final_state_by_tau: tuple[bool, ...] | None = Field(default=None, min_length=len(TAU_GRID), max_length=len(TAU_GRID))
+
+    @model_serializer(mode='wrap')
+    def preserve_legacy_encoding(self, handler):
+        row = handler(self)
+        if self.harmful_final_state_by_tau is None:
+            row.pop('harmful_final_state_by_tau', None)
+        return row
 
 class DevelopmentCandidate(ContractModel):
     configuration: FrozenConfiguration
@@ -59,6 +67,9 @@ class DevelopmentCandidate(ContractModel):
         ids=[r.matched_reference_id for r in self.rows if r.exact_event_correct and r.predicted]
         if len(ids)!=len(set(ids)) or any(i is None for i in ids) or len(ids)>self.reference_count:raise ValueError('One-to-one checked reference matches required')
         if len({r.ledger_id for r in self.rows})!=len(self.rows):raise ValueError('Duplicate ledger ID')
+        if self.configuration.provider_id == 'spring2026-capped-m4-features-v1' and any(
+                row.harmful_final_state_by_tau is None for row in self.rows):
+            raise ValueError('Spring 2026 requires oracle outcomes at all ten thresholds')
         return self
 
 class DevelopmentInput(ContractModel):
@@ -79,36 +90,53 @@ class DevelopmentInput(ContractModel):
 def select_development(data:DevelopmentInput):
     vector=[]
     for candidate in data.candidates:
+        amended = candidate.configuration.provider_id == 'spring2026-capped-m4-features-v1'
         tp=sum(r.predicted and r.exact_event_correct for r in candidate.rows)
         fp=sum(r.predicted and not r.exact_event_correct for r in candidate.rows)
         fn=candidate.reference_count-tp
         f1=Fraction(2*tp,2*tp+fp+fn) if 2*tp+fp+fn else Fraction(0)
         recall=Fraction(tp,tp+fn) if tp+fn else Fraction(0)
         points=[]
-        for tau in TAU_GRID:
+        for point_index, tau in enumerate(TAU_GRID):
             accepted=[r for r in candidate.rows if r.predicted and r.gate_passed and not r.unresolved_soft_issue and r.score is not None and r.score>=tau]
+            accepted_ids = {row.ledger_id for row in accepted}
             wrong=sum(not r.exact_event_correct for r in accepted)
             hard=sum(r.hard_violation for r in accepted)
-            review=sum(r.predicted and r.gate_passed and not r.hard_violation and r not in accepted and r.review_eligible and r.score is not None and r.score>=REVIEW_FLOOR for r in candidate.rows)
-            harmful=sum(r.harmful_final_state for r in candidate.rows)
+            review=sum(r.predicted and r.gate_passed and not r.hard_violation and r.ledger_id not in accepted_ids and r.review_eligible and r.score is not None and r.score>=REVIEW_FLOOR for r in candidate.rows)
+            harmful=sum(r.harmful_final_state_by_tau[point_index] if r.harmful_final_state_by_tau is not None
+                        else r.harmful_final_state for r in candidate.rows)
             points.append({'tau':tau,'accepted':len(accepted),'incorrect':wrong,'accepted_hard_violations':hard,'harmful_final_states':harmful,'review':review,
                 'feasible':bool(accepted and hard==0 and harmful==0 and wrong*20<=len(accepted))})
+            if amended:
+                points[-1].update(coverage=len(accepted)/(tp+fp) if tp+fp else None,
+                                  selective_risk=wrong/len(accepted) if accepted else None,
+                                  rejected=tp+fp-len(accepted)-review)
         feasible=[p for p in points if p['feasible']]
         vector.append({'configuration_digest':candidate.configuration.checksum(),'pipeline_digest':candidate.configuration.pipeline_digest(),'parameter_tuple':list(candidate.configuration.parameter_tuple()),
             'tp':tp,'fp':fp,'fn':fn,'f1':float(f1),'recall':float(recall),'points':points,'feasible':bool(feasible),
             'best_review_count':min((p['review'] for p in feasible),default=None)})
+        if amended:
+            vector[-1]['precision'] = tp/(tp+fp) if tp+fp else None
+    return result_from_development_vector(vector, data.origin, data.pre01_artifact_digest,
+                                          digest(data.model_dump(mode='json')))
+
+
+def result_from_development_vector(vector, origin, pre01_artifact_digest, input_digest):
     eligible=[v for v in vector if v['feasible']]
     def order(v):
         tp,fp,fn=v['tp'],v['fp'],v['fn']
         return (-Fraction(2*tp,2*tp+fp+fn),-Fraction(tp,tp+fn),v['best_review_count'],tuple(v['parameter_tuple']))
     winner=min(eligible,key=order) if eligible else None
-    result={'version':'pre02-v1','origin':data.origin,'status':'SELECTED_NON_THRESHOLD_CONFIGURATION' if winner else 'DEVELOPMENT_INFEASIBLE',
-        'input_digest':digest(data.model_dump(mode='json')),'pre01_artifact_digest':data.pre01_artifact_digest,
+    result={'version':'pre02-v1','origin':origin,'status':'SELECTED_NON_THRESHOLD_CONFIGURATION' if winner else 'DEVELOPMENT_INFEASIBLE',
+        'input_digest':input_digest,'pre01_artifact_digest':pre01_artifact_digest,
         'selected_configuration_digest':winner['configuration_digest'] if winner else None,'candidate_vector':vector,
         'tau_grid':list(TAU_GRID),'development_tau_discarded':True,'recorded_at':datetime.now(timezone.utc).isoformat()}
     return {**result,'integrity_digest':digest(result)}
 
 def verify_development(record,data):
+    from backend.research.frozen_development_ledger import FrozenDevelopmentLedger
+    if isinstance(data,FrozenDevelopmentLedger):
+        return data.verify_record(record)
     body={k:v for k,v in record.items() if k!='integrity_digest'}
     if record.get('integrity_digest')!=digest(body):raise ValueError('PRE-02 integrity mismatch')
     expected=select_development(data)

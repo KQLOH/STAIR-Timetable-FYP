@@ -14,6 +14,7 @@ from backend.research.models import (
     Adjudication, Assignment, Attestation, Comparison, Disagreement, HistoryEntry,
     PageInventory, PageWorkflow, Person, Submission, WorkflowState,
 )
+from backend.research.spring2026_venue import SESSION_IDS
 
 
 class WorkflowError(ValueError):
@@ -213,9 +214,44 @@ def resolved_labels(workflow):
     return tuple(labels[key] for key in sorted(labels))
 
 
+def adjudicate_source_ambiguity(workflow, adjudication, *, approved_scope):
+    """Record a non-originating source exclusion under explicitly approved D2.
+
+    No second/blind submission is manufactured for a team-verification workflow.
+    Only genuinely unresolved source conditional fields may use this path.
+    """
+    primary = _latest(workflow, 'PRIMARY')
+    actor = adjudication.recorded_by.actor_id
+    authorized = getattr(approved_scope, 'authorized_team_actors', ())
+    if (_actor(workflow, 'PRIMARY') not in authorized or workflow.state != WorkflowState.PRIMARY_SUBMITTED
+            or primary is None or workflow.comparison is not None):
+        raise WorkflowError('D2_AUTHORIZED_TEAM_SOURCE_WORKFLOW_REQUIRED')
+    if actor != _actor(workflow, 'ADJUDICATOR') or actor == _actor(workflow, 'PRIMARY'):
+        raise WorkflowError('NON_ORIGINATING_ADJUDICATOR_REQUIRED')
+    if adjudication.decision != 'EXCLUDED_AMBIGUOUS' or len(adjudication.exclusion_region_ids) != 1:
+        raise WorkflowError('SOURCE_EXCLUSION_SCOPE_REQUIRED')
+    if adjudication.disagreement_id in {d.disagreement_id for d in workflow.disagreements}:
+        raise WorkflowError('SOURCE_EXCLUSION_ALREADY_RECORDED')
+    region_id, = adjudication.exclusion_region_ids
+    session_ids = {s.session_id for s in primary.inventory.sessions if s.region_id == region_id}
+    labels = [l for l in primary.labels if l.session_id in session_ids]
+    if len(labels) != 1:
+        raise WorkflowError('SOURCE_EXCLUSION_LABEL_OWNERSHIP_REQUIRED')
+    label, = labels
+    fields = tuple(o.field_name for o in label.revision.observations
+                   if o.field_name in REGISTERED_CONDITIONAL_FIELDS and o.state == FieldState.UNRESOLVED)
+    if not fields:
+        raise WorkflowError('SOURCE_EXCLUSION_NEEDS_UNRESOLVED_EVIDENCE')
+    disagreement = Disagreement(disagreement_id=adjudication.disagreement_id, primary_label_id=label.label_id, fields=fields)
+    return _record(workflow, 'ADJUDICATE_SOURCE_AMBIGUITY', adjudication.recorded_by, workflow.state,
+                   disagreements=(*workflow.disagreements, disagreement),
+                   adjudications=(*workflow.adjudications, adjudication))
+
+
 def verify_reference(workflow: PageWorkflow, inventory: PageInventory, bindings: tuple[tuple[str, str], ...],
                      recorded_by: Attestation, *, field_registry_artifact_id: str,
-                     conditional_fields: tuple[str, ...], independently_audited: bool) -> PageWorkflow:
+                     conditional_fields: tuple[str, ...], independently_audited: bool,
+                     unknown_venue_policy_artifact_id: str | None = None) -> PageWorkflow:
     """Explicit human verification, never called by submission/comparison/export."""
     required_state = WorkflowState.RECONCILED if independently_audited else WorkflowState.PRIMARY_SUBMITTED
     if workflow.source_id is None:
@@ -245,6 +281,9 @@ def verify_reference(workflow: PageWorkflow, inventory: PageInventory, bindings:
             or len(set(left)) != len(left) or len(set(right)) != len(right)):
         raise WorkflowError("GOLD_SOURCE_SESSION_BIJECTION_REQUIRED")
     known = {e.evidence_id for e in inventory.evidence}
+    if unknown_venue_policy_artifact_id and unknown_venue_policy_artifact_id not in recorded_by.evidence_ids:
+        raise WorkflowError("UNKNOWN_VENUE_POLICY_EVIDENCE_REQUIRED")
+    binding_by_label = dict(bindings)
     for label in labels:
         revision = label.revision
         if not revision.core_fields_present:
@@ -252,7 +291,11 @@ def verify_reference(workflow: PageWorkflow, inventory: PageInventory, bindings:
         if has_unresolved_placeholder(revision):
             raise WorkflowError("GOLD_SOURCE_PLACEHOLDER_UNRESOLVED")
         states = {o.field_name: o.state for o in revision.observations}
-        if any(states[name] not in {FieldState.PRESENT, FieldState.SOURCE_ABSENT, FieldState.NOT_APPLICABLE} for name in conditional_fields):
+        conditional = set(conditional_fields)
+        if (unknown_venue_policy_artifact_id and binding_by_label[label.label_id] in SESSION_IDS.values()
+                and states["location"] == FieldState.UNRESOLVED and revision.content.location is None):
+            conditional.discard("location")
+        if any(states[name] not in {FieldState.PRESENT, FieldState.SOURCE_ABSENT, FieldState.NOT_APPLICABLE} for name in conditional):
             raise WorkflowError("GOLD_CONDITIONAL_FIELD_UNRESOLVED")
         if any(set(o.evidence_ids) - known for o in revision.observations):
             raise WorkflowError("GOLD_FIELD_EVIDENCE_UNKNOWN")
@@ -280,6 +323,7 @@ def validate_history(workflow: PageWorkflow) -> bool:
                                    {WorkflowState.INDEPENDENT_SUBMITTED, WorkflowState.LABELS_SUBMITTED}),
             "COMPARE_LABELS": ({WorkflowState.LABELS_SUBMITTED}, {WorkflowState.RECONCILED, WorkflowState.DISPUTED}),
             "ADJUDICATE": ({WorkflowState.DISPUTED}, {WorkflowState.DISPUTED, WorkflowState.RECONCILED}),
+            "ADJUDICATE_SOURCE_AMBIGUITY": ({WorkflowState.PRIMARY_SUBMITTED}, {WorkflowState.PRIMARY_SUBMITTED}),
             "VERIFY_PRIMARY": ({WorkflowState.PRIMARY_SUBMITTED}, {WorkflowState.MANUALLY_VERIFIED_REFERENCE}),
             "VERIFY_INDEPENDENT": ({WorkflowState.RECONCILED}, {WorkflowState.INDEPENDENTLY_VERIFIED}),
         }

@@ -1,0 +1,13 @@
+/* Review field boundaries: visible against the white editor background. */
+#studentEditor input:not([type="checkbox"]),
+#studentEditor select,
+#studentEditor textarea {
+  border-color: #6b7788;
+}
+
+#studentEditor input:focus-visible,
+#studentEditor select:focus-visible,
+#studentEditor textarea:focus-visible {
+  outline: 2px solid #0d655d;
+  outline-offset: 2px;
+}

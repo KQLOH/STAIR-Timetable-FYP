@@ -7,6 +7,7 @@ const STAIRControls = (() => {
             this.mobile = window.matchMedia('(max-width: 820px)');
             this.active = null;
             this.restore = null;
+            this.restoreReplacement = null;
             this.savedOverflow = '';
             this.inertBefore = new Map();
         }
@@ -88,12 +89,13 @@ const STAIRControls = (() => {
             this.focusFirst(document.getElementById('sidebar'));
         }
 
-        openDialog(id, opener = document.activeElement) {
+        openDialog(id, opener = document.activeElement, replacement = null) {
             if (this.active === id) return;
             // Settings opened from the mobile menu returns to its visible trigger.
             if (this.active === 'sidebar') opener = document.getElementById('mobileMenu');
             if (this.active) this.close(false);
             this.restore = opener;
+            this.restoreReplacement = replacement;
             this.active = id;
             const panel = document.getElementById(id);
             panel.classList.add('open');
@@ -129,11 +131,12 @@ const STAIRControls = (() => {
             }
             this.syncMenu();
             if (returnFocus) {
-                const target = this.restore;
+                const target = this.restore?.isConnected ? this.restore : this.restoreReplacement?.();
                 if (target?.isConnected && !target.closest('[inert]') && target.getClientRects().length) target.focus();
                 else document.getElementById(this.mobile.matches ? 'mobileMenu' : 'pageTitle').focus();
             }
             this.restore = null;
+            this.restoreReplacement = null;
         }
 
         navigate() {

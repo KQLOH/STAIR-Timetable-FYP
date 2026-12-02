@@ -14,11 +14,12 @@ from backend.models.evidence import EvidenceSpan,BoundingBox,ParseIssue
 from backend.reconstruction.models import digest
 
 VERSION='source-dated-week-grid-v1'
+DETAIL_VERSION='source-dated-week-details-v2'
 COURSE=re.compile(r'\b[A-Z]{2,6}\d{3,4}[A-Z]?\b')
 DATE=re.compile(r'\b\d{4}-\d{2}-\d{2}\b')
 CLOCK=re.compile(r'\b\d{1,2}:\d{2}\b')
 
-def extract_dated_pdf(filename,content_type,content):
+def extract_dated_pdf(filename,content_type,content,*,details=False):
     from backend.services.file_extractor import extract_document
     from backend.services.extraction_adapter import adapt_extraction
     import pypdfium2 as pdfium
@@ -28,13 +29,13 @@ def extract_dated_pdf(filename,content_type,content):
     with pdfium.PdfDocument(content) as doc:
         image=doc[0].render(scale=200/72).to_pil().convert('RGB')
         if image.width*image.height>8_000_000:raise ValueError('DATED_WEEK_PIXEL_CAP')
-        parsed,trace=parse_week(packet,image)
-    return {'data':parsed.model_dump(mode='json'),'layout_profile':VERSION,'layout_evidence':None,
+        parsed,trace=parse_week(packet,image,details=details)
+    return {'data':parsed.model_dump(mode='json'),'layout_profile':DETAIL_VERSION if details else VERSION,'layout_evidence':None,
         'source_derivation':trace,'research_status':'OPT_IN_EXPLORATORY_PARTIAL_FIELDS',
         'scope':'First source-dated weekly grid; overview/other pages are not silently treated as additional sessions.',
         'calendar_write_authorized':False}
 
-def parse_week(packet,image,*,timezone=None):
+def parse_week(packet,image,*,timezone=None,details=False):
     candidates=[]
     for threshold in (210,230,245):
         grid=visible_grid(image,pixel_threshold=threshold)
@@ -99,13 +100,26 @@ def parse_week(packet,image,*,timezone=None):
             'start_time':axis['intervals'][scoped[0]][0],'end_time':axis['intervals'][scoped[-1]][1]}
         kind=re.search(r'\(([LTP])\)',raw)
         if kind:content['session_type']={'L':'Lecture','T':'Tutorial','P':'Practical'}[kind[1]]
+        marker=None
+        if details:
+            # Explicit cell grammar: code (type) venue lecturer clock interval.
+            # No neighbouring session supplies a missing or unclear type.
+            metadata=re.search(r'\b'+re.escape(code.group())+r'\s*\((?P<type>[A-Za-z0-9])\)\s+'
+                r'(?P<venue>[A-Za-z][A-Za-z0-9-]{1,20})\s+(?P<lecturer>[A-Za-z][A-Za-z .\'-]+?)\s+'
+                r'\d{1,2}:\d{2}\s*[AP]M\s*[-–—]',raw)
+            if metadata:
+                content['location']=metadata['venue'];content['lecturer']=metadata['lecturer'].strip()
+                if metadata['type'] not in {'L','T','P'}:marker=metadata['type']
         if re.search('replac',raw,re.I):content['source_class_status']='REPLACEMENT'
+        version=DETAIL_VERSION if details else VERSION
         observations=[FieldObservation(field_name=f,state='PRESENT',evidence_ids=tuple(refs),origin='derived',
-            transformations=(VERSION,'measured-header-cell-association')) for f in content]
-        observations.extend(FieldObservation(field_name=f,state='MISSING') for f in EventContent.model_fields if f not in content)
-        rev=EventRevision(revision_id=uuid5(NAMESPACE_URL,sid),source_document_id=packet.source.source_document_id,method_id=VERSION,configuration_digest=digest(VERSION),
+            transformations=(version,'measured-header-cell-association')) for f in content]
+        observations.extend(FieldObservation(field_name=f,state='UNRESOLVED' if f=='session_type' and marker else 'MISSING',
+            raw_value=marker if f=='session_type' else None,evidence_ids=(sid,) if f=='session_type' and marker else ()) for f in EventContent.model_fields if f not in content)
+        rev=EventRevision(revision_id=uuid5(NAMESPACE_URL,sid+':'+version) if details else uuid5(NAMESPACE_URL,sid),source_document_id=packet.source.source_document_id,method_id=version,configuration_digest=digest(version),
             content=EventContent.model_validate(content),observations=tuple(observations))
         events.append(CanonicalEvent(candidate_id=sid,identity=EventIdentity(event_id=uuid5(NAMESPACE_URL,'event:'+sid)),revision=rev,extraction_status='PARTIAL'))
     return CanonicalTimetable(source=packet.source,evidence=tuple(evidence),events=tuple(events),issues=tuple(issues)),{
         'status':'SOURCE_DATED_PARTIAL_FIELDS','events':len(events),'clock_proof':axis,'source_dates':len(daydates),
-        'timezone_not_assumed':True,'unverified_location_and_lecturer_retained_missing':True,'calendar_write_authorized':False}
+        'timezone_not_assumed':True,'unverified_location_and_lecturer_retained_missing':not details,
+        'literal_detail_profile':details,'calendar_write_authorized':False}

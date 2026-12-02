@@ -396,10 +396,11 @@ class MatchingAndSearchTests(unittest.TestCase):
         self.assertEqual(o['components'][0]['reason'],'OPERATION_CAP')
 
     def test_component_cap(self):
-        p=packet(SINGLE+' Cohort C1','CS102 Tuesday 12:00-13:00 Cohort C1')
-        o=output(p,settings=development_settings(max_component_groups=1))
-        self.assertEqual(o['components'][0]['reason'],'COMPONENT_GROUP_CAP')
-        self.assertFalse(o['packet']['events'])
+        p=packet(SINGLE+' Cohort C1','CS102 Monday 10:30-12:00 Cohort C1')
+        for mode in ('constrained','unconstrained'):
+            o=output(p,mode,settings=development_settings(max_component_groups=1))
+            self.assertEqual(o['components'][0]['reason'],'COMPONENT_GROUP_CAP')
+            self.assertFalse(o['packet']['events'])
 
     def test_wallclock_abort_no_canonical_output(self):
         settings=development_settings(watchdog_seconds=1); g=build_graph(packet(SINGLE),settings)

@@ -1,10 +1,31 @@
 """Start the account-based application. No interactive console authorization."""
 from pathlib import Path
 import argparse
+import socket
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+
+def reserve_listener(port, policy):
+    """Keep ownership through server startup; a probe followed by bind would race."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        # Windows SO_REUSEADDR can allow a second process to steal a bound port.
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        listener.bind(('127.0.0.1', port))
+    except OSError:
+        listener.close()
+        raise SystemExit(
+            f'STAIR could not reserve 127.0.0.1:{port}. Another application may already be running.\n'
+            f'Requested calendar policy: {policy}. This launch did not change the running mode.\n'
+            'No browser was opened or account storage loaded by this launch.\n'
+            'To switch modes, press Ctrl+C in the existing STAIR server window, '
+            'then start the desired launcher and sign in again.'
+        ) from None
+    return listener
 
 
 def main():
@@ -67,29 +88,30 @@ def main():
     if args.operating_point:
         from backend.review.registration import load_approved_registry
         registry = load_approved_registry(args.operating_point, args.operating_approval_sha256)
-    app = build_student_app(args.storage, origin=origin, registry=registry,
-                            calendar_policy=args.calendar_policy, calendar_context=context, grounded_service=grounded,
-                            google_config=google_config)
-    print('STAIR Student App: ' + origin)
-    print('Create your STAIR account in the browser. Google and Intranet sign-in are separate.')
-    print('Calendar policy: ' + args.calendar_policy)
-    if args.calendar_policy == 'registered-accept' and registry is None:
-        print('Strict output is blocked until an authentic approved operating point is supplied.')
-    server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=args.port, access_log=False, workers=1))
-    if args.open_browser:
-        import threading
-        import time
-        import webbrowser
-        def open_when_ready():
-            for _ in range(300):
-                if server.started:
-                    webbrowser.open(origin)
-                    return
-                if server.should_exit:
-                    return
-                time.sleep(0.1)
-        threading.Thread(target=open_when_ready, daemon=True).start()
-    server.run()
+    with reserve_listener(args.port, args.calendar_policy) as listener:
+        app = build_student_app(args.storage, origin=origin, registry=registry,
+                                calendar_policy=args.calendar_policy, calendar_context=context, grounded_service=grounded,
+                                google_config=google_config)
+        print('STAIR Student App: ' + origin)
+        print('Create your STAIR account in the browser. Google and Intranet sign-in are separate.')
+        print('Calendar policy: ' + args.calendar_policy)
+        if args.calendar_policy == 'registered-accept' and registry is None:
+            print('Strict output is blocked until an authentic approved operating point is supplied.')
+        server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=args.port, access_log=False, workers=1))
+        if args.open_browser:
+            import threading
+            import time
+            import webbrowser
+            def open_when_ready():
+                for _ in range(300):
+                    if server.started:
+                        webbrowser.open(origin)
+                        return
+                    if server.should_exit:
+                        return
+                    time.sleep(0.1)
+            threading.Thread(target=open_when_ready, daemon=True).start()
+        server.run(sockets=[listener])
 
 
 if __name__ == '__main__':
