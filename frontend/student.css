@@ -53,3 +53,9 @@
 .student-account-host #accountReviewPanel {margin-bottom:24px}
 .student-workflow button:focus-visible,.student-auth input:focus-visible,.student-schedule-form input:focus-visible {outline:3px solid #3a86d7;outline-offset:3px}
 @media(max-width:640px) {.student-workflow{padding:16px}.student-class-row{grid-template-columns:auto 1fr}.student-class-row>.student-actions{grid-column:2;margin:0}.student-date-grid{grid-template-columns:1fr}.student-auth{padding:24px}.student-actions .button{flex:1 1 auto}}
+.source-class-status { padding-left: .55rem; border-left: .3rem solid transparent; }
+.source-class-status.normal { border-left-color: #46854d; }
+.source-class-status.replacement { border-left-color: #aea434; }
+.source-class-status.clashed_or_public_holiday { border-left-color: #a63134; }
+.evidence-box.evidence-primary { border:2px solid #147d72; background:#147d7215; z-index:2; }
+.evidence-box.evidence-supporting { border:1px dashed #147d72; background:transparent; }

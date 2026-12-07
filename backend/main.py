@@ -164,8 +164,10 @@ def health():
 
 
 @app.post("/api/extract")
-async def extract_uploaded_timetable(request: Request, pipeline: str = "evidence", layout_profile: str | None = None):
+async def extract_uploaded_timetable(request: Request, pipeline: str = "evidence", layout_profile: str | None = None, application_reader: str | None = None):
     """Extract a bounded raw-body upload; filename is supplied in X-Filename."""
+    if application_reader is not None and (application_reader!='standard' or pipeline!='evidence' or layout_profile is not None):
+        raise HTTPException(422,'Application reader requires the evidence-only standard upload')
     if pipeline not in {"evidence", "B1", "B2", "B2H-v1"}:
         raise HTTPException(status_code=422, detail="pipeline must be evidence, B1, B2, or B2H-v1")
     if layout_profile is not None and (layout_profile not in {'auto','ocr-ruled-grid-s2a-v1','ocr-block-grid-s2b-v1','source-dated-week-grid-v1','source-dated-week-details-v2'} or pipeline != 'evidence'):
@@ -178,6 +180,7 @@ async def extract_uploaded_timetable(request: Request, pipeline: str = "evidence
         except ValueError as error:
             raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from error
     chunks = []
+    source_geometry=[]
     total = 0
     async for chunk in request.stream():
         total += len(chunk)
@@ -203,6 +206,9 @@ async def extract_uploaded_timetable(request: Request, pipeline: str = "evidence
                 force_ocr=bool(layout_profile) or pipeline in {"B1", "B2", "B2H-v1"},
                 **({'collector':supplementary} if layout_profile else {}),
             )
+            if pipeline=='evidence' and document.media_type=='application/pdf':
+                source_geometry.extend({'page':p.page,'width':p.width,'height':p.height,
+                    'coordinate_space':'PDF_POINTS' if p.regions and all('pdf-native' in (r.adapter or '') for r in p.regions) else 'PIXELS'} for p in document.pages)
             if layout_profile:
                 from backend.layout.ruled_models import RuledEvidence
                 from backend.layout.block_models import BlockEvidence
@@ -211,8 +217,12 @@ async def extract_uploaded_timetable(request: Request, pipeline: str = "evidence
                 sidecar = evidence_type(source_document_id=document.source_id, content_sha256=document.checksum,
                                        pages=tuple(supplementary))
                 return {'success':True,'pipeline':pipeline,'data':packet.model_dump(mode='json'),
-                        'layout_profile':layout_profile,'layout_evidence':sidecar.model_dump(mode='json')}
-            return adapt_extraction(document) if pipeline == "evidence" else adapt_baseline(document, pipeline)
+                        'layout_profile':layout_profile,'layout_evidence':sidecar.model_dump(mode='json'),'source_geometry':source_geometry}
+            packet=adapt_extraction(document) if pipeline == "evidence" else adapt_baseline(document, pipeline)
+            if application_reader=='standard' and document.media_type=='application/pdf':
+                from backend.layout.dated_application import read_pdf
+                packet=read_pdf(packet,b''.join(chunks))
+            return packet
         packet = await run_in_threadpool(process_upload)
     except STAIRException as error:
         raise HTTPException(status_code=error.status_code, detail={"code": error.code, "message": str(error), "diagnostic_code": getattr(error, "diagnostic_code", None)}) from error
@@ -224,7 +234,41 @@ async def extract_uploaded_timetable(request: Request, pipeline: str = "evidence
             raise HTTPException(422, safe+': unsupported input or bounded evidence limit exceeded') from None
         raise HTTPException(status_code=422, detail="Invalid extracted event/evidence contract.") from None
     if layout_profile:return packet
-    return {"success": True, "pipeline": pipeline, "data": packet.model_dump(mode="json")}
+    return {"success": True, "pipeline": pipeline, "data": packet.model_dump(mode="json"),
+            **({'source_geometry':source_geometry} if source_geometry else {}),
+            **({'application_reader':'source-dated-week-details-v2'} if application_reader and packet.events else {})}
+
+
+@app.post('/api/source/pdf-preview')
+async def source_pdf_preview(request:Request,page:int=1):
+    """Read-only local upload preview. Never stores a PDF or authorizes an action."""
+    import subprocess,sys,base64
+    if request.headers.get('content-type','').split(';')[0]!='application/pdf':raise HTTPException(415,'PDF required')
+    raw=bytearray()
+    async for chunk in request.stream():
+        raw.extend(chunk)
+        if len(raw)>MAX_UPLOAD_BYTES:raise HTTPException(413,'PDF preview limit')
+    if not raw.startswith(b'%PDF-') or not 1<=page<=100:raise HTTPException(422,'Invalid PDF or page')
+    def render():
+        from io import BytesIO
+        import pdfplumber
+        try:
+            with pdfplumber.open(BytesIO(raw)) as pdf:
+                count=len(pdf.pages)
+                if not 1<=page<=count<=100:raise ValueError('Invalid page')
+                source_page=pdf.pages[page-1]
+                geometry={'media_box':list(source_page.mediabox),'crop_box':list(source_page.cropbox),
+                    'rotation':source_page.rotation,'coordinate_origin':'TOP_LEFT'}
+        except Exception:raise HTTPException(422,'Invalid PDF') from None
+        if not 1<=page<=count<=100:raise HTTPException(422,'Invalid PDF page')
+        try:
+            result=subprocess.run([sys.executable,'-B','-m','backend.analysis.source_preview',str(page)],input=bytes(raw),capture_output=True,timeout=15,cwd=PROJECT_ROOT)
+        except (OSError,subprocess.TimeoutExpired):raise HTTPException(503,'PDF preview unavailable') from None
+        if result.returncode or not result.stdout.startswith(b'\x89PNG') or len(result.stdout)>8*1024*1024:raise HTTPException(422,'PDF preview unavailable')
+        from hashlib import sha256
+        return {'page':page,'page_count':count,'content_sha256':sha256(raw).hexdigest(),
+                'geometry':geometry,'png_base64':base64.b64encode(result.stdout).decode('ascii')}
+    return await run_in_threadpool(render)
 
 
 # =========================================================

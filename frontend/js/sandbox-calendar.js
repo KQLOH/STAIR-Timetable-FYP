@@ -208,13 +208,16 @@
         eventButton(segment,compact=false) {
             const event=segment.event,pending=event.state!=='saved';
             const result=button('',()=>this.showEvent(event),'sc-event sc-colour-'+colour(event.body.summary)+(pending?' sc-pending':''));
+            const minutes=segment.endMinute-segment.startMinute;
+            if(!compact && minutes<=60)result.classList.add('sc-short');
+            if(!compact && minutes<=35)result.classList.add('sc-tiny');
             const time=shortTime(event.start,this.zone)+'–'+shortTime(event.end,this.zone);
-            result.append(node('strong',event.body.summary),node('span',time));
-            if(!compact && event.body.location)result.append(node('span',event.body.location));
+            result.append(node('strong',event.body.summary),node('span',time,'sc-event-time'));
+            if(!compact && event.body.location)result.append(node('span',event.body.location,'sc-event-location'));
             const label=pending?(event.state==='approved-preview'?'Approved preview · not saved':'Preview · not saved'):
                 event.metadata.current_revision_id && event.metadata.current_revision_id!==event.metadata.revision_id?'Saved · source changed':'Saved';
-            if(!compact || pending)result.append(node('small',label));
-            result.setAttribute('aria-label',event.body.summary+', '+dateText(segment.date)+', '+time+', '+label);
+            if(!compact || pending)result.append(node('small',label,'sc-event-state'));
+            result.setAttribute('aria-label',event.body.summary+', '+dateText(segment.date)+', '+time+', '+(event.body.location || 'Venue not supplied')+', '+label);
             result.title=event.body.summary+' · '+time+' · '+(event.body.location || 'Venue not supplied')+' · '+label;
             return result;
         }
@@ -270,6 +273,7 @@
             const full=value=>new Intl.DateTimeFormat('en-GB',{dateStyle:'full',timeStyle:'short',timeZone:this.zone}).format(new Date(value));
             for(const [name,value] of [['Starts',full(event.start)],['Ends',full(event.end)],['Display timezone',this.zone],
                 ['Venue',event.body.location || 'Not supplied'],['Destination','STAIR sandbox on this computer']])facts.append(node('dt',name),node('dd',value));
+            if(event.body.description)facts.append(node('dt','Details'),node('dd',event.body.description));
             if(event.metadata.saved_at)facts.append(node('dt','Last applied'),node('dd',new Date(event.metadata.saved_at*1000).toLocaleString()));
             if(event.metadata.calendar_policy)facts.append(node('dt','Checks used when saved'),node('dd',event.metadata.calendar_policy==='registered-accept'?'Registered ACCEPT and source-supported dates':'Personal confirmation; not research ACCEPT'));
             this.dialog.append(facts);

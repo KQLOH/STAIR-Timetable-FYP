@@ -5,6 +5,8 @@ A Software Engineering FYP prototype with a FastAPI backend and HTML/CSS/JavaScr
 
 ## Student account application
 
+For a scanned source-dated weekly timetable PDF, choose **Standard image or PDF**. The application tries the existing dated-week reader only when it measures a unique date/time grid; unsupported layouts retain the general reader. Only the first weekly grid supplies sessions: a course overview is not counted again and no whole-semester completeness is inferred. PDF previews render original pages as images with page navigation, without depending on an embedded browser PDF viewer. Unreadable room codes or class-type glyphs remain unresolved for source-backed correction. All calendar validation, preview and explicit approval requirements still apply. This application path does not change registered baseline inputs or research configurations.
+
 Double-click either launcher below. It checks the project's `.venv` and `venv`, the sibling `STAIR-Timetable\.venv`, then existing Python installations on PATH and under your local Python installation directory. It selects the first interpreter that can import the application, PDF/image/OCR dependencies and timezone data, and prints its path. No environment activation, package installation or manual command is needed when an existing compatible environment is available. Microsoft Store aliases are skipped. If none passes, use the installation instructions below.
 
 - **[Start STAIR Human-Confirmed.cmd](Start%20STAIR%20Human-Confirmed.cmd)**: personal application use and the Viva demonstration of human-reviewed saving to a private local test calendar. This explicitly selects `--calendar-policy human-confirmed`.
