@@ -58,6 +58,9 @@ def parse_week(packet,image,*,timezone=None,details=False):
     if len(crops)>72:raise ValueError('DATED_WEEK_CELL_CAP')
     words=crop_reader(image,crops)
     def text(key):return ' '.join(w['text'] for w in words[key])
+    def score(key):
+        values=[w['confidence'] for w in words[key] if w.get('confidence') is not None]
+        return sum(values)/len(values) if values else None
     daydates={}
     for i,c in enumerate(cells):
         if c['left']==0:
@@ -88,34 +91,51 @@ def parse_week(packet,image,*,timezone=None,details=False):
         if (cell['row'] not in daydates or not scoped or columns[scoped[0]][0]!=cell['left'] or columns[scoped[-1]][1]!=cell['right']):
             issues.append(ParseIssue(code='DATED_WEEK_UNRESOLVED_SOURCE_CELL'));continue
         sid='dated-cell:'+digest([packet.source.content_sha256,cell,raw]);bbox=BoundingBox(x0=cell['bbox'][0],y0=cell['bbox'][1],x1=cell['bbox'][2],y1=cell['bbox'][3],coordinate_space='PIXELS')
-        evidence.append(EvidenceSpan(evidence_id=sid,source_document_id=packet.source.source_document_id,route='ocr',raw_text=raw,bbox=bbox,page=1))
+        evidence.append(EvidenceSpan(evidence_id=sid,source_document_id=packet.source.source_document_id,route='ocr',raw_text=raw,bbox=bbox,page=1,confidence=score(i)))
         # Bind date/header evidence as separate source spans, not a fabricated
         # date or time appended to the body OCR text.
         refs=[sid]
         for key in [k for k,c in enumerate(cells) if c['row']==cell['row'] and c['left']==0]+[top[columns[j][0]] for j in scoped]+[lower[columns[j][0]] for j in scoped]:
             eid='dated-header:'+digest([packet.source.content_sha256,cells[key],text(key)])
-            if eid not in {e.evidence_id for e in evidence}:evidence.append(EvidenceSpan(evidence_id=eid,source_document_id=packet.source.source_document_id,route='ocr',raw_text=text(key),page=1))
+            if eid not in {e.evidence_id for e in evidence}:
+                box=cells[key]['bbox']
+                evidence.append(EvidenceSpan(evidence_id=eid,source_document_id=packet.source.source_document_id,route='ocr',raw_text=text(key),page=1,confidence=score(key),bbox=BoundingBox(x0=box[0],y0=box[1],x1=box[2],y1=box[3],coordinate_space='PIXELS')))
             refs.append(eid)
         content={'course_code':code.group(),'day_of_week':daydates[cell['row']].isoweekday(),'date':daydates[cell['row']],
             'start_time':axis['intervals'][scoped[0]][0],'end_time':axis['intervals'][scoped[-1]][1]}
         kind=re.search(r'\(([LTP])\)',raw)
         if kind:content['session_type']={'L':'Lecture','T':'Tutorial','P':'Practical'}[kind[1]]
-        marker=None
+        marker=None;venue_marker=None
         if details:
             # Explicit cell grammar: code (type) venue lecturer clock interval.
             # No neighbouring session supplies a missing or unclear type.
             metadata=re.search(r'\b'+re.escape(code.group())+r'\s*\((?P<type>[A-Za-z0-9])\)\s+'
-                r'(?P<venue>[A-Za-z][A-Za-z0-9-]{1,20})\s+(?P<lecturer>[A-Za-z][A-Za-z .\'-]+?)\s+'
+                r'(?P<venue>\S{2,21})\s+(?P<lecturer>[A-Za-z][A-Za-z .\'-]+?)\s+'
                 r'\d{1,2}:\d{2}\s*[AP]M\s*[-–—]',raw)
             if metadata:
-                content['location']=metadata['venue'];content['lecturer']=metadata['lecturer'].strip()
+                # OCR punctuation in a room code is unresolved, not repaired by guessing.
+                if re.fullmatch(r'[A-Z][A-Z0-9-]{1,20}',metadata['venue']):content['location']=metadata['venue']
+                else:venue_marker=metadata['venue']
+                content['lecturer']=metadata['lecturer'].strip()
                 if metadata['type'] not in {'L','T','P'}:marker=metadata['type']
-        if re.search('replac',raw,re.I):content['source_class_status']='REPLACEMENT'
+        if details and ('location' not in content or 'session_type' not in content):
+            from backend.layout.cell_fields import reread
+            recovered=reread(image,cell['bbox'],venue='location' not in content,session_type='session_type' not in content)
+            for field,reading in recovered.items():
+                eid='dated-field:'+digest([packet.source.content_sha256,cell,field,reading])
+                field_box=BoundingBox(x0=reading['box'][0],y0=reading['box'][1],x1=reading['box'][2],y1=reading['box'][3],coordinate_space='PIXELS')
+                import json
+                reading_text=reading['value'] if field=='location' else reading['readings'][0]
+                evidence.append(EvidenceSpan(evidence_id=eid,source_document_id=packet.source.source_document_id,route='ocr',raw_text=reading_text,bbox=field_box,page=1,transformations=(reading['method'],'original-ocr:'+reading['original_reading'],'recognition-trace:'+json.dumps(reading.get('glyph_readings',reading['readings'])))))
+                refs.append(eid);content[field]=reading['value']
+        if re.search('replac',raw,re.I):content['source_class_status']='replacement'
         version=DETAIL_VERSION if details else VERSION
-        observations=[FieldObservation(field_name=f,state='PRESENT',evidence_ids=tuple(refs),origin='derived',
+        scores=[e.confidence for e in evidence if e.evidence_id in refs and e.confidence is not None]
+        observations=[FieldObservation(field_name=f,state='PRESENT',evidence_ids=tuple(refs),origin='derived',confidence=min(scores) if scores else None,
             transformations=(version,'measured-header-cell-association')) for f in content]
-        observations.extend(FieldObservation(field_name=f,state='UNRESOLVED' if f=='session_type' and marker else 'MISSING',
-            raw_value=marker if f=='session_type' else None,evidence_ids=(sid,) if f=='session_type' and marker else ()) for f in EventContent.model_fields if f not in content)
+        uncertain={k:v for k,v in {'session_type':marker,'location':venue_marker}.items() if v}
+        observations.extend(FieldObservation(field_name=f,state='UNRESOLVED' if f in uncertain else 'MISSING',
+            raw_value=uncertain.get(f),evidence_ids=(sid,) if f in uncertain else ()) for f in EventContent.model_fields if f not in content)
         rev=EventRevision(revision_id=uuid5(NAMESPACE_URL,sid+':'+version) if details else uuid5(NAMESPACE_URL,sid),source_document_id=packet.source.source_document_id,method_id=version,configuration_digest=digest(version),
             content=EventContent.model_validate(content),observations=tuple(observations))
         events.append(CanonicalEvent(candidate_id=sid,identity=EventIdentity(event_id=uuid5(NAMESPACE_URL,'event:'+sid)),revision=rev,extraction_status='PARTIAL'))

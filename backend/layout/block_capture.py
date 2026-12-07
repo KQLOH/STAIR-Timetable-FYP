@@ -62,9 +62,16 @@ def detect_regions(image,source_id,page):
     # JPEG perturbs RGB within a flat fill. Segment by dominant color channel,
     # retaining a measured representative RGB key for provenance. Neutral grid
     # separators remain gaps; no closing across adjacent rectangles is applied.
-    family=rgb.argmax(axis=2)
+    # Hue sectors keep yellow separate from red even when R is slightly larger
+    # than G. A largest-channel bucket merges the two source fills.
+    maximum=rgb.max(axis=2).astype(float);minimum=rgb.min(axis=2).astype(float)
+    delta=np.maximum(maximum-minimum,1);channels=rgb.astype(float)
+    dominant=rgb.argmax(axis=2)
+    hue=np.where(dominant==0,(channels[:,:,1]-channels[:,:,2])/delta,
+        np.where(dominant==1,2+(channels[:,:,2]-channels[:,:,0])/delta,4+(channels[:,:,0]-channels[:,:,1])/delta))
+    family=np.floor((hue+.5)%6).astype(int)
     keys=np.zeros((h,w),dtype=np.int32)
-    for channel in range(3):
+    for channel in range(6):
         mask=(chroma>=np.maximum(DETECTION_CONFIG['minimum_chroma'],rgb.max(axis=2)*DETECTION_CONFIG['minimum_relative_chroma'])) & (family==channel)
         if mask.any():
             representative=np.median(q[mask],axis=0).astype(int)

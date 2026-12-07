@@ -106,7 +106,8 @@
         requireValue(payload?.success === true && payload.pipeline === pipeline, "Unexpected extraction response or pipeline.");
         const packet = validatePacket(payload.data);
         requireValue(pipeline === "evidence" || packet.source.route === "ocr" && packet.evidence.every(s => s.route === "ocr"), "Baseline response substituted a non-OCR route.");
-        requireValue(pipeline !== "evidence" || packet.events.length === 0, "Evidence-only response unexpectedly contains baseline events.");
+        const dated=payload.application_reader==='source-dated-week-details-v2' && pipeline==='evidence' && packet.source.media_type==='application/pdf' && packet.events.every(e=>e.revision.method_id==='source-dated-week-details-v2');
+        requireValue(pipeline !== "evidence" || packet.events.length === 0 || dated, "Evidence-only response unexpectedly contains baseline events.");
         return packet;
     }
     function validateReconstruction(envelope, profile = "m4-development-v1") {
@@ -233,9 +234,10 @@
                 emit(`Extracting ${pipeline} evidence…`);
                 automatic = automatic && pipeline === 'evidence' && !blockGrid && !ruledGrid;
                 let selectedLayoutProfile = blockGrid ? "ocr-block-grid-s2b-v1" : ruledGrid ? "ocr-ruled-grid-s2a-v1" : null;
-                const extracted = await this.request(`/api/extract?pipeline=${encodeURIComponent(pipeline)}` + (automatic ? "&layout_profile=auto" : selectedLayoutProfile ? "&layout_profile=" + selectedLayoutProfile : ""), {
+                const extracted = await this.request(`/api/extract?pipeline=${encodeURIComponent(pipeline)}` + (automatic ? "&layout_profile=auto" : selectedLayoutProfile ? "&layout_profile=" + selectedLayoutProfile : layout && mime==='application/pdf' && pipeline==='evidence' ? '&application_reader=standard' : ''), {
                     method:"POST", headers:{"Content-Type":mime, "X-Filename":filename}, body:file}, signal);
                 result.extraction = validateExtraction(extracted, pipeline);
+                result.sourceGeometry=extracted.source_geometry || [];
                 if (automatic) {
                     requireValue(extracted.reader_selection === 'measured-structure-v1' &&
                         [null, 'ocr-block-grid-s2b-v1', 'ocr-ruled-grid-s2a-v1'].includes(extracted.layout_profile), 'Invalid automatic reader selection.');
@@ -253,7 +255,7 @@
                 emit("Evidence extracted; reconstruction pending…");
                 if (reconstruct) {
                     try {
-                        result.reconstructionProfile = blockGrid ? "ocr-block-grid-s2b-v1" : ruledGrid ? "ocr-ruled-grid-s2a-v1" : layout && result.extraction.source.route === "ocr" ? "ocr-layout-m52-v1" : "m4-development-v1";
+                        result.reconstructionProfile = blockGrid ? "ocr-block-grid-s2b-v1" : ruledGrid ? "ocr-ruled-grid-s2a-v1" : extracted.application_reader==='source-dated-week-details-v2' || layout && result.extraction.source.route === "ocr" ? "ocr-layout-m52-v1" : "m4-development-v1";
                         if (layout && result.extraction.source.route !== "ocr") result.diagnostics.push("OCR layout adapter not applicable to this source route; original M4 path used.");
                         result.reconstruction = await this.request("/api/reconstruct", {method:"POST", headers:{"Content-Type":"application/json"},
                             body:JSON.stringify({packet:result.extraction, decoder_mode:"constrained", profile:result.reconstructionProfile, context:{},
@@ -424,7 +426,7 @@
     }
     function sourceSpans(result) {
         const original=result.extraction?.evidence || [];
-        if (!result.layoutEvidence) return original;
+        if(!result.layoutEvidence && result.mime!=='application/pdf')return original;
         const aliases=new Set(Object.values(result.reconstruction?.execution_metadata?.capture_aliases || {}));
         const extra=[...(result.reconstruction?.canonical_output?.packet?.evidence || []),...(result.reviewEvidence || [])];
         return [...original,...extra.filter(s=>!aliases.has(s.evidence_id) && !original.some(o=>o.evidence_id===s.evidence_id))];
@@ -490,8 +492,9 @@
     }
     function renderSource(result) {
         const container=global.document.getElementById("documentPreview");if (!container) return;
+        container._stairResult=result;
         if (container.dataset.previewUrl===result.previewUrl) {
-            if (result.layoutEvidence) {
+            if (result.layoutEvidence || result.mime==='application/pdf') {
                 const frame=container.querySelector(".source-frame"), image=frame?.querySelector("img");
                 if (frame && image) drawBoxes(frame,image,result);
             }
@@ -506,9 +509,31 @@
             download.href=result.previewUrl;download.download='copied-timetable.txt';
             container.append(text,download,node('p',global.STAIRAccountMode?'Your original text is retained as source evidence. Editing connects to your account automatically. Copied text does not retain the original page layout.':'Keep this exact text file to reconnect saved reviews. To enable editing, personally authorize the saved original in the local review app. Copied text does not retain the original page layout.'));
         } else if (result.mime === "application/pdf") {
-            const frame=node("iframe");frame.src=result.previewUrl;frame.title="Local uploaded PDF";frame.setAttribute("sandbox", "");
+            const frame=node('div',null,'source-frame'),image=node('img');image.alt='Original PDF page 1';frame.append(image);
+            const status=node('p','Loading original PDF page…'),previous=node('button','Previous page'),next=node('button','Next page');
+            previous.type=next.type='button';let page=1,generation=0,pageCount=1;
+            const load=async(requested=page)=>{
+                const token=++generation;previous.disabled=next.disabled=true;
+                try {
+                    if(result.pdfPreview?.page===requested && image.complete && image.naturalWidth){drawBoxes(frame,image,result);return true;}
+                    const response=await global.fetch((typeof API_BASE==='string' ? API_BASE : '')+'/api/source/pdf-preview?page='+requested,{method:'POST',headers:{'Content-Type':'application/pdf'},body:result.file});
+                    const data=await response.json();if(!response.ok || !/^[A-Za-z0-9+/=]+$/.test(data.png_base64 || ''))throw Error('Preview unavailable');
+                    if(token!==generation || container.dataset.previewUrl!==result.previewUrl)return false;
+                    const sourceHash=result.extraction?.source.content_sha256;
+                    if((sourceHash && data.content_sha256!==sourceHash) || data.page!==requested)throw Error('Source binding mismatch');
+                    frame.querySelectorAll('.evidence-box').forEach(e=>e.remove());
+                    page=requested;pageCount=data.page_count;result.pdfPreview=data;
+                    image.dataset.page=String(page);image.dataset.sourceSha256=data.content_sha256;image.src='data:image/png;base64,'+data.png_base64;image.alt='Original PDF page '+page;
+                    await image.decode();
+                    if(token!==generation || container.dataset.previewUrl!==result.previewUrl)return false;
+                    status.textContent='Original PDF · page '+page+' / '+pageCount;drawBoxes(frame,image,result);return true;
+                } catch(error){if(token===generation)status.textContent='This page could not be displayed. Open the original PDF below.';return false;}
+                finally{if(token===generation){previous.disabled=page===1;next.disabled=page>=pageCount;}}
+            };
+            result.showPdfPage=load;
+            previous.onclick=()=>{if(page>1)load(page-1);};next.onclick=()=>{if(page<pageCount)load(page+1);};
             const link=node("a", "Open local PDF if embedded preview is unsupported");link.href=result.previewUrl;link.target="_blank";link.rel="noopener noreferrer";
-            container.append(frame,link,node("p","PDF coordinates are listed with evidence; PDF overlay is not supported."));
+            container.append(frame,status,previous,next,link);load();
         } else {
             const frame=node("div",null,"source-frame");const image=node("img");image.src=result.previewUrl;image.alt="Local uploaded timetable";
             image.addEventListener("load",()=>drawBoxes(frame,image,result));frame.append(image);container.append(frame);
@@ -518,19 +543,43 @@
             if (orientation != null && orientation !== 1) container.append(node("p","Source orientation differs: overlay disabled. Inspect the listed original coordinates."));
         }
     }
+    function sourcePreviewBox(span,result,image) {
+        const b=span.bbox;
+        if(!b || !image.naturalWidth || !image.naturalHeight)return null;
+        if(result.mime!=='application/pdf')return b.coordinate_space==='PIXELS'?b:null;
+        const preview=result.pdfPreview,geometry=preview?.geometry;
+        if(!geometry || geometry.coordinate_origin!=='TOP_LEFT' || preview.page!==span.page || Number(image.dataset.page)!==span.page || image.dataset.sourceSha256!==preview.content_sha256 || preview.content_sha256!==result.extraction?.source.content_sha256)return null;
+        const media=geometry.media_box,crop=geometry.crop_box;
+        if(![media,crop].every(a=>Array.isArray(a) && a.length===4 && a.every(Number.isFinite)) || media[2]<=media[0] || media[3]<=media[1])return null;
+        let points=[b.x0,b.y0,b.x1,b.y1];
+        if(b.coordinate_space!=='PDF_POINTS') {
+            const source=result.sourceGeometry?.find(p=>p.page===span.page && p.coordinate_space==='PIXELS') || result.layoutEvidence?.pages?.find(p=>p.page===span.page);
+            const width=b.coordinate_space==='NORMALIZED'?1:source?.width,height=b.coordinate_space==='NORMALIZED'?1:source?.height;
+            if(!(width>0 && height>0))return null;
+            points=[crop[0]+b.x0/width*(crop[2]-crop[0]),crop[1]+b.y0/height*(crop[3]-crop[1]),crop[0]+b.x1/width*(crop[2]-crop[0]),crop[1]+b.y1/height*(crop[3]-crop[1])];
+        }
+        // The renderer pads to MediaBox but cannot show content outside CropBox.
+        points=[Math.max(points[0],crop[0]),Math.max(points[1],crop[1]),Math.min(points[2],crop[2]),Math.min(points[3],crop[3])];
+        const box={x0:(points[0]-media[0])/(media[2]-media[0])*image.naturalWidth,y0:(points[1]-media[1])/(media[3]-media[1])*image.naturalHeight,
+            x1:(points[2]-media[0])/(media[2]-media[0])*image.naturalWidth,y1:(points[3]-media[1])/(media[3]-media[1])*image.naturalHeight};
+        if(!Object.values(box).every(Number.isFinite) || box.x0<0 || box.y0<0 || box.x1>image.naturalWidth+1 || box.y1>image.naturalHeight+1 || box.x1<=box.x0 || box.y1<=box.y0)return null;
+        return box;
+    }
     function drawBoxes(frame,image,result) {
         frame.querySelectorAll(".evidence-box").forEach(e=>e.remove());
         if (!image.naturalWidth || !image.naturalHeight) return;
-        const page=result.layoutEvidence?.pages?.find(p=>p.page===1);
-        if (page && (page.width!==image.naturalWidth || page.height!==image.naturalHeight ||
+        const pdf=result.mime==='application/pdf',number=pdf?Number(image.dataset.page):1;
+        const page=result.layoutEvidence?.pages?.find(p=>p.page===number);
+        if (!pdf && page && (page.width!==image.naturalWidth || page.height!==image.naturalHeight ||
             ![null,undefined,1].includes(page.transform?.source_exif_orientation))) return;
         // Block outlines are the useful default for S2b; all raw word/line
         // evidence stays accessible in the inspection panel.
-        const overlaySpans=page?.regions?.length ? page.regions.map(r=>({bbox:r.bbox,page:1,evidence_id:r.region_id})) : sourceSpans(result);
+        const overlaySpans=pdf ? sourceSpans(result).filter(s=>result.sourceSelection?.evidenceIds.includes(s.evidence_id)) : page?.regions?.length ? page.regions.map(r=>({bbox:r.bbox,page:number,evidence_id:r.region_id})) : sourceSpans(result);
         for (const span of overlaySpans) {
-            const b=span.bbox;
-            if (!b || b.coordinate_space!=="PIXELS" || span.page!==1 || b.x0<0 || b.y0<0 || b.x1>image.naturalWidth || b.y1>image.naturalHeight) continue;
+            const b=sourcePreviewBox(span,result,image);
+            if (!b || span.page!==number || b.x0<0 || b.y0<0 || b.x1>image.naturalWidth+1 || b.y1>image.naturalHeight+1) continue;
             const box=node("button",null,"evidence-box");box.type="button";box.dataset.evidenceId=span.evidence_id;
+            if(pdf)box.classList.add(result.sourceSelection.primaryIds.includes(span.evidence_id)?'evidence-primary':'evidence-supporting');
             box.setAttribute("aria-label","Inspect original source region");box.title="Source region; technical references are available in Advanced Details";
             Object.assign(box.style,{left:`${100*b.x0/image.naturalWidth}%`,top:`${100*b.y0/image.naturalHeight}%`,width:`${100*(b.x1-b.x0)/image.naturalWidth}%`,height:`${100*(b.y1-b.y0)/image.naturalHeight}%`});
             box.addEventListener("click",()=>{
@@ -573,6 +622,13 @@
     function eventRegions(event,result) {
         const observations=event.revision.observations;
         const observedIds=new Set(observations.flatMap(o=>o.evidence_ids));
+        if(result.mime==='application/pdf') {
+            const ids=new Set(observations.filter(o=>['course_code','course_name'].includes(o.field_name)).flatMap(o=>o.evidence_ids).map(id=>originalEvidenceId(result,id)));
+            const bound=sourceSpans(result).filter(s=>ids.has(originalEvidenceId(result,s.evidence_id)) && s.page && s.bbox);
+            const cells=bound.filter(s=>s.evidence_id.startsWith('dated-cell:') || s.locator?.startsWith('cell:') || s.locator?.startsWith('region:'));
+            const primary=cells.length?cells:bound.filter(s=>s.raw_text.includes(event.revision.content.course_code || event.revision.content.course_name));
+            return [...new Map(primary.map(s=>[s.page+':'+JSON.stringify(s.bbox),s])).values()].map(s=>({page:{page:s.page,words:[],...(result.sourceGeometry?.find(p=>p.page===s.page) || {})},region:{region_id:s.evidence_id,bbox:s.bbox,source_cell:true}}));
+        }
         if(result.layoutEvidence?.profile==='ocr-ruled-grid-s2a-v1') {
             const anchors=new Set(observations.filter(o=>['course_code','course_name'].includes(o.field_name)).flatMap(o=>o.evidence_ids));
             const spans=(result.reconstruction?.canonical_output?.packet?.evidence || []).filter(s=>anchors.has(s.evidence_id) && s.locator?.startsWith('cell:') && s.bbox?.coordinate_space==='PIXELS');
@@ -617,6 +673,26 @@
         panel.append(back,title,node('p','Original image and OCR readings. These may differ from the interpreted fields.','inspection-note'));
         global.document.querySelectorAll('.class-card').forEach(card=>card.classList.toggle('is-selected',card.dataset.candidateId===event.candidate_id));
         if(!matches.length)panel.append(node('p','A source image region is unavailable. Open the class’s technical details to inspect its evidence.'));
+        if(result.mime==='application/pdf') {
+            const refs=new Set(event.revision.observations.flatMap(o=>o.evidence_ids).map(id=>originalEvidenceId(result,id)));
+            const primaryIds=matches.map(m=>m.region.region_id);
+            const spans=sourceSpans(result).filter(s=>refs.has(originalEvidenceId(result,s.evidence_id)));
+            result.sourceSelection={candidateId:event.candidate_id,primaryIds,evidenceIds:spans.map(s=>s.evidence_id)};
+            const first=matches[0];
+            if(first && result.showPdfPage)result.showPdfPage(first.page.page).then(ok=>{
+                if(!ok || result.sourceSelection?.candidateId!==event.candidate_id || panel.hidden)return;
+                const image=global.document.querySelector('#documentPreview img');
+                const b=sourcePreviewBox({page:first.page.page,bbox:first.region.bbox},result,image);
+                if(!b)return;
+                const canvas=node('canvas');canvas.width=Math.ceil(b.x1-b.x0)*2;canvas.height=Math.ceil(b.y1-b.y0)*2;
+                canvas.setAttribute('role','img');canvas.setAttribute('aria-label','Original source crop for selected class');
+                canvas.getContext('2d').drawImage(image,b.x0,b.y0,b.x1-b.x0,b.y1-b.y0,0,0,canvas.width,canvas.height);panel.append(canvas);
+                [...global.document.querySelectorAll('.evidence-box')].find(e=>e.dataset.evidenceId===first.region.region_id)?.scrollIntoView({block:'nearest'});
+            });
+            panel.append(node('p','Solid outline: selected class. Dashed outlines: its linked source evidence. Coordinates without a bound page frame are not drawn.'));
+            for(const span of spans)panel.append(details('Page '+span.page+' · linked source evidence',span.raw_text));
+            panel.append(details('Interpreted fields',event.revision.content));title.focus();return;
+        }
         for(const {page,region} of matches) {
             highlightEvidence(region.region_id);
             const image=global.document.querySelector('#documentPreview img'),b=region.bbox;
@@ -684,7 +760,12 @@
                 }
             }
             const regionDetails=result.reconstruction?.canonical_output?.layout?.regions || [];
-            if(eventRegions(event,result).some(({region})=>regionDetails.some(d=>d.region_id===region.region_id && d.issues?.includes('RED_REGION_REQUIRES_CLASH_OR_HOLIDAY_REVIEW'))))
+            const statuses={normal:'Normal Class',replacement:'Replacement Class',clashed_or_public_holiday:'Clashed Class / Class on Public Holiday'};
+            const detected=c.source_class_status?.toLowerCase() || eventRegions(event,result).map(({region})=>regionDetails.find(d=>d.region_id===region.region_id)?.source_class_status).find(Boolean);
+            if(statuses[detected])facts.append(node('p',statuses[detected],'source-class-status '+detected));
+            const replacedDates=[...new Set(eventRegions(event,result).flatMap(({region})=>regionDetails.find(d=>d.region_id===region.region_id)?.replaced_class_dates || []))];
+            if(replacedDates.length)facts.append(node('p','Replaces original class on '+replacedDates.join(', ')+'. The event date is the timetable row date shown above.'));
+            if(detected==='clashed_or_public_holiday' && eventRegions(event,result).some(({region})=>regionDetails.some(d=>d.region_id===region.region_id && d.issues?.includes('RED_REGION_REQUIRES_CLASH_OR_HOLIDAY_REVIEW'))))
                 facts.append(node('p','Red class block — check for a clash or public holiday.','uncertain-field'));
             const corrections=eventRegions(event,result).flatMap(({region})=>regionDetails.find(d=>d.region_id===region.region_id)?.ocr_corrections || []);
             if(!humanCorrected(event) && corrections.some(c=>c.status==='AMBIGUOUS'))facts.append(node('p','Possible OCR error — please check','uncertain-field'));
@@ -729,5 +810,5 @@
     }
 
     global.STAIRUpload = Object.freeze({MAX_BYTES,PIPELINES,Controller,validateFile,validatePacket,validateExtraction,validateReconstruction,
-        calendarBundle,calendarBundleFromResult,boundRouting,routingSummary,renderRoutingSummary,copiedTextFile,validateCopiedText,eventIdentity,humanCorrected,independentlyVerified,needsStudentReview,mergeSavedViews,readerConfiguration,validatePolicy,eventView,sourceLabel,originalEvidenceId,displayedEvents,renderEvidence,renderStructuredEvidence,renderSource,drawBoxes,renderCards,uniqueEvents,filteredEvents,verified,eventRegions,friendlyDate,friendlyTime,inspectEvent,expandSource,diagnostic,friendlyFailure,reviewIngestBody,highlightEvidence});
+        calendarBundle,calendarBundleFromResult,boundRouting,routingSummary,renderRoutingSummary,copiedTextFile,validateCopiedText,eventIdentity,humanCorrected,independentlyVerified,needsStudentReview,mergeSavedViews,readerConfiguration,validatePolicy,eventView,sourceLabel,originalEvidenceId,displayedEvents,renderEvidence,renderStructuredEvidence,renderSource,drawBoxes,sourcePreviewBox,renderCards,uniqueEvents,filteredEvents,verified,eventRegions,friendlyDate,friendlyTime,inspectEvent,expandSource,diagnostic,friendlyFailure,reviewIngestBody,highlightEvidence});
 })(globalThis);

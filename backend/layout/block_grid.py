@@ -314,6 +314,12 @@ def four_line_fields(packet,page,region,words,span):
 def block_fields(packet,page,region,words):
     span=_span(packet,page,words,'region:'+region.region_id,region.bbox)
     nodes=_raw_nodes(packet.source,span,words);issues=[]
+    from backend.services.class_status import replaced_dates
+    originals=set(replaced_dates(span.raw_text))
+    if originals:
+        # Annotation dates refer to the old occurrence. The event date comes
+        # from the measured weekday/date row, never from "replaced class for".
+        nodes=[n for n in nodes if not (n.field=='date' and (str(n.value) in originals or n.raw in originals))]
     lines=_lines(words);texts=[' '.join(w.text.strip() for w in ws) for ws in lines]
     line_fields={'location','lecturer','section','cohort_id'}
     nodes=[n for n in nodes if n.field not in line_fields]
@@ -539,7 +545,8 @@ def _group(region,span,nodes,issues,anchor=None):
         options={digest({'value':n.value,'state':n.state.value}):n for n in nodes if n.field==field}
         if len(options)>8:raise ValueError('S2B_FIELD_VALUE_CAP')
         missing=FieldNode(candidate_id='~MISSING:'+field,node_id='~MISSING:'+field,field=field,state=FieldState.MISSING)
-        domains[field]=tuple(sorted(options.values(),key=lambda n:n.node_id))+(missing,)
+        values=tuple(sorted(options.values(),key=lambda n:n.node_id))
+        domains[field]=values if field=='source_class_status' and len(values)==1 and values[0].state==FieldState.PRESENT else values+(missing,)
     gid='s2b-group-'+digest({'region':region.region_id,'span':span.evidence_id,'anchor':anchor})
     return EventGroup(group_id=gid,evidence_ids=tuple(sorted({i for n in nodes for i in n.evidence_ids})),
         domains=domains,relations=relations(domains),diagnostics=tuple(sorted(set(issues+['S2B_APPLICATION_ONLY']))))
@@ -570,7 +577,19 @@ def block_graph(packet,supplement):
             words,ocr_issues=select_region_words(words)
             span,nodes,local_issues=block_fields(packet,page,region,words);local_issues.extend(ocr_issues);evidence[span.evidence_id]=span
             key=region.pixel_color_key-1;red,green,blue=key//1024,(key//32)%32,key%32
-            if red>green and red>blue:
+            from backend.services.class_status import colour_status
+            status=colour_status((red*8,green*8,blue*8))
+            detail['source_class_status']=status
+            from backend.services.class_status import replaced_dates
+            detail['replaced_class_dates']=replaced_dates(span.raw_text)
+            if status:
+                from backend.reconstruction.models import FieldNode
+                key=digest([region.region_id,'source_class_status',region.pixel_color_key])
+                colour_node=FieldNode(candidate_id=key,node_id='colour:'+key,field='source_class_status',value=status,state=FieldState.PRESENT,
+                    raw=str((red*8,green*8,blue*8)),evidence_ids=(span.evidence_id,),ownership_units=(region.region_id+':source-fill',),
+                    transformations=('measured-existing-source-fill','source-fill-rgb:'+str((red*8,green*8,blue*8))))
+                nodes=[n for n in nodes if n.field!='source_class_status']+[colour_node]
+            if status=='clashed_or_public_holiday':
                 local_issues.append('RED_REGION_REQUIRES_CLASH_OR_HOLIDAY_REVIEW')
             detail['selected_word_ids']=[w.evidence_id for w in words]
             if supplement.correction_mode=='context-v1':

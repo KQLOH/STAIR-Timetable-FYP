@@ -108,6 +108,9 @@ def relations(domains):
 
 
 def layout_graph(packet):
+    from backend.layout.dated_application import graph as dated_graph
+    dated=dated_graph(packet)
+    if dated is not None:return dated
     clusters,edges,issues,excluded=associations(packet)
     settings=development_settings(profile_id=PROFILE)
     graph=build_graph(packet,settings)

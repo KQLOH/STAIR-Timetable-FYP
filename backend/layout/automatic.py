@@ -62,5 +62,6 @@ def extract_automatic(filename, media_type, content):
         model = BlockEvidence if profile == 'ocr-block-grid-s2b-v1' else RuledEvidence
         sidecar = model(source_document_id=document.source_id, content_sha256=document.checksum, pages=tuple(collector))
     return {'success': True, 'pipeline': 'evidence', 'data': packet.model_dump(mode='json'),
+            'source_geometry':[{'page':p.page,'width':p.width,'height':p.height,'coordinate_space':'PDF_POINTS' if p.regions and all('pdf-native' in (r.adapter or '') for r in p.regions) else 'PIXELS'} for p in document.pages] if is_pdf else [],
             'layout_profile': profile, 'layout_evidence': sidecar.model_dump(mode='json') if sidecar else None,
             'reader_selection': 'measured-structure-v1'}
